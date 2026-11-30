@@ -64,15 +64,28 @@ struct Target {
 }
 
 const TARGETS: &[Target] = &[
-    Target { key: "npm", label: "npm cache", path: "$HOME/.npm/_cacache", risk: Risk::Safe, as_root: false, clean: "rm -rf $HOME/.npm/_cacache" },
-    Target { key: "cargo-cache", label: "Cargo registry cache", path: "$HOME/.cargo/registry/cache", risk: Risk::Safe, as_root: false, clean: "rm -rf $HOME/.cargo/registry/cache" },
-    Target { key: "cargo-src", label: "Cargo registry sources", path: "$HOME/.cargo/registry/src", risk: Risk::Safe, as_root: false, clean: "rm -rf $HOME/.cargo/registry/src" },
-    Target { key: "cache", label: "~/.cache (application caches)", path: "$HOME/.cache", risk: Risk::Review, as_root: false, clean: "rm -rf $HOME/.cache" },
+    Target { key: "npm", label: "npm cache", path: ".npm/_cacache", risk: Risk::Safe, as_root: false, clean: "cd ~ && rm -rf ./.npm/_cacache" },
+    Target { key: "cargo-cache", label: "Cargo registry cache", path: ".cargo/registry/cache", risk: Risk::Safe, as_root: false, clean: "cd ~ && rm -rf ./.cargo/registry/cache" },
+    Target { key: "cargo-src", label: "Cargo registry sources", path: ".cargo/registry/src", risk: Risk::Safe, as_root: false, clean: "cd ~ && rm -rf ./.cargo/registry/src" },
+    Target { key: "cache", label: "~/.cache (application caches)", path: ".cache", risk: Risk::Review, as_root: false, clean: "cd ~ && rm -rf ./.cache" },
     Target { key: "apt", label: "apt package downloads", path: "/var/cache/apt/archives", risk: Risk::Review, as_root: true, clean: "apt-get clean" },
 ];
 
-fn tmp_find(ctx: &Ctx) -> String {
-    format!("find /tmp -mindepth 1 -maxdepth 1 -mmin +{}", ctx.settings.temp_min_age_hours * 60)
+const TMP_PRUNE: &str = r"\( -name '.*-unix' -o -name 'systemd-private-*' -o -name 'tmux-*' -o -name 'ssh-*' -o -name 'snap-private-tmp' -o -name 'wsl*' \) -prune";
+
+fn tmp_minutes(ctx: &Ctx) -> u64 {
+    ctx.settings.temp_min_age_hours.max(1) * 60
+}
+
+/// Sizes (one per line) of the files the sweep would delete.
+fn tmp_scan_script(ctx: &Ctx) -> String {
+    format!("find /tmp -mindepth 1 {TMP_PRUNE} -o -type f -mmin +{} -printf '%s\\n' 2>/dev/null", tmp_minutes(ctx))
+}
+
+/// Per-file sweep that skips live entries; `-delete` is avoided because it disables `-prune`.
+fn tmp_clean_script(ctx: &Ctx) -> String {
+    let n = tmp_minutes(ctx);
+    format!("find /tmp -mindepth 1 {TMP_PRUNE} -o -type f -mmin +{n} -exec rm -f {{}} + ; find /tmp -mindepth 1 {TMP_PRUNE} -o -type d -empty -mmin +{n} -exec rmdir {{}} + 2>/dev/null; true")
 }
 
 fn wsl_args<'a>(distro: &'a str, as_root: bool, script: &'a str) -> Vec<&'a str> {
@@ -112,8 +125,8 @@ impl Cleaner for WslCachesCleaner {
         }
     }
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
-        let du_script = format!("du -sb {} 2>/dev/null", TARGETS.iter().map(|t| t.path).collect::<Vec<_>>().join(" "));
-        let tmp_script = format!("{} -exec du -sb {{}} + 2>/dev/null", tmp_find(ctx));
+        let du_script = format!("cd ~ && du -sb {} 2>/dev/null", TARGETS.iter().map(|t| if t.path.starts_with('/') { t.path.to_string() } else { format!("./{}", t.path) }).collect::<Vec<_>>().join(" "));
+        let tmp_script = tmp_scan_script(ctx);
         let mut items = Vec::new();
         for distro in user_distros(ctx)? {
             let name = distro.name.as_str();
@@ -126,8 +139,8 @@ impl Cleaner for WslCachesCleaner {
                 .filter_map(|(size, path)| Some((size.trim().parse().ok()?, path.trim())))
                 .collect();
             for t in TARGETS {
-                let suffix = t.path.trim_start_matches("$HOME");
-                let Some((size, _)) = lines.iter().find(|(_, p)| p.ends_with(suffix)) else { continue };
+                let suffix = format!("/{}", t.path.trim_start_matches('/'));
+                let Some((size, _)) = lines.iter().find(|(_, p)| p.ends_with(&suffix)) else { continue };
                 if *size == 0 {
                     continue;
                 }
@@ -138,7 +151,7 @@ impl Cleaner for WslCachesCleaner {
                 );
             }
             let tmp = ctx.run_cached("wsl", &wsl_args(name, false, &tmp_script)).map_err(|e| e.to_string())?;
-            let tmp_size: u64 = tmp.stdout.lines().filter_map(|l| l.split('\t').next()?.trim().parse::<u64>().ok()).sum();
+            let tmp_size: u64 = tmp.stdout.lines().filter_map(|l| l.trim().parse::<u64>().ok()).sum();
             if tmp_size > 0 {
                 let label = format!("{name} — /tmp entries older than {}h", ctx.settings.temp_min_age_hours);
                 items.push(
@@ -156,7 +169,7 @@ impl Cleaner for WslCachesCleaner {
         if items.is_empty() {
             return report;
         }
-        let tmp_clean = format!("{} -exec rm -rf {{}} +", tmp_find(ctx));
+        let tmp_clean = tmp_clean_script(ctx);
         for item in items {
             let (Some(distro), Some(target)) = (item.meta("distro"), item.meta("target")) else {
                 report.skipped += 1;
@@ -292,8 +305,8 @@ mod tests {
     #[test]
     fn scans_caches_per_user_distro() {
         let r = base_runner()
-            .on("-d Ubuntu -e sh -c du -sb", 1, "1000\t/home/me/.npm/_cacache\n500\t/home/me/.cache\n300\t/var/cache/apt/archives\n")
-            .on("-d Ubuntu -e sh -c find /tmp", 0, "10\t/tmp/a\n20\t/tmp/b\n");
+            .on("-d Ubuntu -e sh -c cd ~ && du -sb", 1, "1000\t/home/me/.npm/_cacache\n500\t/home/me/.cache\n300\t/var/cache/apt/archives\n")
+            .on("-d Ubuntu -e sh -c find /tmp", 0, "10\n20\n");
         let items = WslCachesCleaner.scan(&ctx(env(), r)).unwrap();
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["wsl-caches:Ubuntu:npm", "wsl-caches:Ubuntu:cache", "wsl-caches:Ubuntu:apt", "wsl-caches:Ubuntu:tmp"]);
@@ -308,16 +321,18 @@ mod tests {
         let r = Arc::new(
             base_runner()
                 .on("du -sb", 0, "1000\t/home/me/.npm/_cacache\n300\t/var/cache/apt/archives\n")
-                .on("find /tmp", 0, "5\t/tmp/a\n"),
+                .on("find /tmp", 0, "5\n"),
         );
         let c = ctx(env(), r.clone());
         let items = WslCachesCleaner.scan(&c).unwrap();
         let report = WslCachesCleaner.clean(&c, &items);
         assert_eq!(report.bytes_freed, 1305);
         let calls = r.calls();
-        assert!(calls.contains(&"wsl -d Ubuntu -e sh -c rm -rf $HOME/.npm/_cacache".to_string()));
+        assert!(calls.contains(&"wsl -d Ubuntu -e sh -c cd ~ && rm -rf ./.npm/_cacache".to_string()));
         assert!(calls.contains(&"wsl -d Ubuntu -u root -e sh -c apt-get clean".to_string()));
-        assert!(calls.contains(&"wsl -d Ubuntu -u root -e sh -c find /tmp -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +".to_string()));
+        let prune = r"\( -name '.*-unix' -o -name 'systemd-private-*' -o -name 'tmux-*' -o -name 'ssh-*' -o -name 'snap-private-tmp' -o -name 'wsl*' \) -prune";
+        let expected_tmp = format!("wsl -d Ubuntu -u root -e sh -c find /tmp -mindepth 1 {prune} -o -type f -mmin +1440 -exec rm -f {{}} + ; find /tmp -mindepth 1 {prune} -o -type d -empty -mmin +1440 -exec rmdir {{}} + 2>/dev/null; true");
+        assert!(calls.contains(&expected_tmp));
     }
 
     #[test]
@@ -350,5 +365,23 @@ mod tests {
         assert_eq!(items[0].meta("fileSize"), Some("2048"));
         let actions = WslCompactCleaner.elevated_actions(&c, &items);
         assert_eq!(actions[1], ElevatedAction::CompactVhd { path: docker_data_vhd(&env) });
+    }
+
+    #[test]
+    fn docker_desktop_distros_are_not_scanned() {
+        let r = Arc::new(base_runner().on("du -sb", 0, "1000\t/home/me/.npm/_cacache\n"));
+        let items = WslCachesCleaner.scan(&ctx(env(), r.clone())).unwrap();
+        assert!(items.iter().all(|i| i.meta("distro") == Some("Ubuntu")));
+        assert!(r.calls().iter().all(|c| !c.contains("docker-desktop")));
+    }
+
+    #[test]
+    fn failed_command_counts_as_skipped_with_error() {
+        let r = Arc::new(base_runner().on("du -sb", 0, "1000\t/home/me/.npm/_cacache\n").on("rm -rf", 1, ""));
+        let c = ctx(env(), r);
+        let items = WslCachesCleaner.scan(&c).unwrap();
+        let report = WslCachesCleaner.clean(&c, &items);
+        assert_eq!((report.skipped, report.items_cleaned, report.bytes_freed), (1, 0, 0));
+        assert_eq!(report.errors.len(), 1);
     }
 }
