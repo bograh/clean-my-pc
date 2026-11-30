@@ -189,10 +189,11 @@ pub fn clean_selected(
                 // Reconcile per cleaner: requests are authoritative. Each request needs a result;
                 // surplus results and results for cleaners we never asked about are ignored.
                 // Outcome rule: counts are in selected items, not files or actions. If every request
-                // of a cleaner has a clean result (no errors, skipped == 0), all of that cleaner's
-                // admin items count as cleaned; otherwise (a failed or missing result) all of them
-                // count as skipped, since items cannot be attributed to individual actions. Helper
-                // file-level skip counts go to the log.
+                // of a cleaner has a result and the cleaner freed bytes (> 0) or had no problems,
+                // all of that cleaner's admin items count as cleaned, even if some files were
+                // locked (those errors stay listed); otherwise (nothing freed with errors, or a
+                // missing result) all of them count as skipped, since items cannot be attributed
+                // to individual actions. Helper file-level skip counts go to the log.
                 let mut requested: Vec<&str> = Vec::new();
                 for req in &elevated {
                     if !requested.contains(&req.cleaner_id.as_str()) {
@@ -207,8 +208,10 @@ pub fn clean_selected(
                     }
                     let report = merge(&mut reports, id);
                     let mut all_clean = mine.len() >= want;
+                    let mut freed = 0u64;
                     for res in mine.iter().take(want) {
                         report.bytes_freed += res.bytes_freed;
+                        freed += res.bytes_freed;
                         if res.skipped > 0 {
                             ctx.note(format!("elevated helper skipped {} file(s) for {id}", res.skipped));
                         }
@@ -221,7 +224,7 @@ pub fn clean_selected(
                         report.errors.push("elevated helper returned no result for this action".into());
                     }
                     let n_items = admin_items.get(id).copied().unwrap_or(0);
-                    if all_clean {
+                    if mine.len() >= want && (all_clean || freed > 0) {
                         report.items_cleaned += n_items;
                     } else {
                         report.skipped += n_items;
@@ -367,6 +370,8 @@ mod tests {
         panics: bool,
         /// Each result reports this many skipped files plus an error.
         failed_files: usize,
+        /// Bytes each result reports as freed.
+        freed: u64,
     }
 
     impl Elevator for FakeElevator {
@@ -381,7 +386,7 @@ mod tests {
                 .iter()
                 .map(|r| ActionResult {
                     cleaner_id: r.cleaner_id.clone(),
-                    bytes_freed: 100,
+                    bytes_freed: self.freed,
                     skipped: self.failed_files,
                     errors: if self.failed_files > 0 { vec!["file busy".into()] } else { vec![] },
                 })
@@ -397,7 +402,7 @@ mod tests {
     }
 
     fn elevator(ok: bool) -> FakeElevator {
-        FakeElevator { result: if ok { Ok(()) } else { Err("declined".into()) }, seen: Mutex::new(vec![]), limit: None, extra_result_for: None, panics: false, failed_files: 0 }
+        FakeElevator { result: if ok { Ok(()) } else { Err("declined".into()) }, seen: Mutex::new(vec![]), limit: None, extra_result_for: None, panics: false, failed_files: 0, freed: 100 }
     }
 
     fn test_ctx() -> Ctx {
@@ -522,12 +527,26 @@ mod tests {
     }
 
     #[test]
-    fn helper_file_failures_count_skipped_per_selected_item_not_per_file() {
+    fn helper_file_failures_with_bytes_freed_count_cleaned_and_keep_errors() {
         let (cleaners, items) = many_items_one_action();
         let mut el = elevator(true);
         el.failed_files = 40;
         let c = test_ctx();
         let summary = clean_selected(&cleaners, &c, &items, &el, None, &|_| {});
+        let r = &summary.reports[0];
+        assert_eq!(r.items_cleaned, 3);
+        assert_eq!(r.skipped, 0);
+        assert_eq!(r.bytes_freed, 100);
+        assert_eq!(r.errors, vec!["file busy".to_string()]);
+    }
+
+    #[test]
+    fn helper_file_failures_with_nothing_freed_count_skipped() {
+        let (cleaners, items) = many_items_one_action();
+        let mut el = elevator(true);
+        el.failed_files = 40;
+        el.freed = 0;
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, None, &|_| {});
         let r = &summary.reports[0];
         assert_eq!(r.skipped, 3);
         assert_eq!(r.items_cleaned, 0);

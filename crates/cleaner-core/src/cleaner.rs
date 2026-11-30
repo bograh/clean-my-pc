@@ -79,25 +79,27 @@ impl Ctx {
         result
     }
 
-    /// Removes one selected item: counts 1 in `items_cleaned`, or 1 in `skipped` if anything in it
-    /// could not be removed. File counts go to the log, not the report.
+    /// Removes one selected item. Counts 1 in `items_cleaned` when it freed bytes or was removed
+    /// completely, and 1 in `skipped` when Safety refused it or nothing could be removed. Per-file
+    /// failures (locked or in-use files) are listed in `errors` but do not make the item skipped.
     pub fn remove(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) {
-        if self.remove_part(path, allowed_root, report) {
+        let part = self.remove_part(path, allowed_root, report);
+        if !part.refused && part.counts_as_cleaned() {
             report.items_cleaned += 1;
         } else {
             report.skipped += 1;
         }
     }
 
-    /// Removes part of an item (bytes and errors are reported, item counts are left to the caller).
-    /// Returns true if everything was removed.
-    pub fn remove_part(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) -> bool {
+    /// Removes part of an item (bytes and errors are reported, item counts are left to the caller,
+    /// see `Removal::counts_as_cleaned`).
+    pub fn remove_part(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) -> Removal {
         let prefix = if self.dry_run { "[dry-run] " } else { "" };
         match safe_remove(&self.safety, path, allowed_root, self.dry_run) {
             Err(e) => {
                 report.errors.push(e.to_string());
                 self.note(format!("refused {}: {e}", path.display()));
-                false
+                Removal { complete: false, refused: true, freed: 0 }
             }
             Ok(s) => {
                 report.bytes_freed += s.bytes_freed;
@@ -105,7 +107,7 @@ impl Ctx {
                     report.errors.push(e);
                 }
                 self.note(format!("{prefix}removed {} ({} bytes, {} skipped)", path.display(), s.bytes_freed, s.skipped));
-                s.skipped == 0
+                Removal { complete: s.skipped == 0, refused: false, freed: s.bytes_freed }
             }
         }
     }
@@ -114,11 +116,11 @@ impl Ctx {
     pub fn remove_children(&self, dir: &Path, report: &mut CleanReport) {
         match std::fs::read_dir(dir) {
             Ok(entries) => {
-                let mut all = true;
+                let mut total = Removal { complete: true, refused: false, freed: 0 };
                 for entry in entries.flatten() {
-                    all &= self.remove_part(&entry.path(), dir, report);
+                    total.merge(self.remove_part(&entry.path(), dir, report));
                 }
-                if all {
+                if total.counts_as_cleaned() {
                     report.items_cleaned += 1;
                 } else {
                     report.skipped += 1;
@@ -129,6 +131,29 @@ impl Ctx {
                 report.errors.push(format!("{}: {e}", dir.display()));
             }
         }
+    }
+}
+
+/// Outcome of removing (part of) one item.
+#[derive(Debug, Clone, Copy)]
+pub struct Removal {
+    pub complete: bool,
+    /// Safety refused the path outright.
+    pub refused: bool,
+    pub freed: u64,
+}
+
+impl Removal {
+    pub fn merge(&mut self, other: Removal) {
+        self.complete &= other.complete;
+        self.refused |= other.refused;
+        self.freed += other.freed;
+    }
+
+    /// An item counts as cleaned when it was removed completely or freed bytes; per-file failures
+    /// alone do not make it skipped.
+    pub fn counts_as_cleaned(&self) -> bool {
+        self.complete || self.freed > 0
     }
 }
 
@@ -200,5 +225,30 @@ mod tests {
         assert_eq!(r.skipped, 0);
         assert!(target.exists());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_counts_skipped_when_safety_refuses_the_item() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let c = ctx(Env::rooted(&root.join("env")), FakeRunner::new());
+        // A path outside the allowed root is refused by Safety: whole item skipped.
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("a.bin"), vec![0u8; 4]).unwrap();
+        let mut r = CleanReport::new("x");
+        c.remove(&other, &root.join("elsewhere"), &mut r);
+        assert_eq!((r.items_cleaned, r.skipped), (0, 1));
+        assert!(!r.errors.is_empty());
+    }
+
+    #[test]
+    fn removal_counts_cleaned_only_when_complete_or_bytes_freed() {
+        assert!(Removal { complete: false, refused: false, freed: 5 }.counts_as_cleaned());
+        assert!(Removal { complete: true, refused: false, freed: 0 }.counts_as_cleaned());
+        assert!(!Removal { complete: false, refused: false, freed: 0 }.counts_as_cleaned());
+        let mut m = Removal { complete: true, refused: false, freed: 0 };
+        m.merge(Removal { complete: false, refused: false, freed: 7 });
+        assert!(m.counts_as_cleaned() && !m.complete && m.freed == 7);
     }
 }

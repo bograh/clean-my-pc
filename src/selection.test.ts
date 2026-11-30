@@ -55,6 +55,12 @@ describe("selection", () => {
     expect([...defaultSelection(scans)]).toEqual(["npm:cache"]);
   });
 
+  it("does not pre-select safe items whose size is unknown", () => {
+    const unknown = { ...item("windows-junk", "wintemp", "safe", 0, true), meta: { sizeUnknown: "true" } };
+    const withUnknown: CleanerScan[] = [{ ...scans[0], items: [...scans[0].items, unknown] }];
+    expect([...defaultSelection(withUnknown)]).toEqual(["npm:cache"]);
+  });
+
   it("hides dangerous items unless advanced", () => {
     const all = new Set(["npm:cache", "docker-volumes:v1"]);
     expect(selectedTotal(scans, all, false)).toBe(100);

@@ -87,11 +87,11 @@ impl Cleaner for UserTempCleaner {
                 report.errors.push(format!("{}: missing path", item.label));
                 continue;
             };
-            let mut all = true;
+            let mut total = crate::cleaner::Removal { complete: true, refused: false, freed: 0 };
             for entry in entries_older_than(dir, hours(ctx)) {
-                all &= ctx.remove_part(&entry, &temp, &mut report);
+                total.merge(ctx.remove_part(&entry, &temp, &mut report));
             }
-            if all {
+            if total.counts_as_cleaned() {
                 report.items_cleaned += 1;
             } else {
                 report.skipped += 1;

@@ -14,7 +14,10 @@ export function visibleItems(scan: CleanerScan, showAdvanced: boolean): Item[] {
 }
 
 export function defaultSelection(scans: CleanerScan[]): Set<string> {
-  return new Set(scans.flatMap((s) => s.items.filter((i) => i.risk === "safe").map((i) => i.id)));
+  // Unknown-size items (e.g. admin-only Windows temp) stay unchecked so a default clean never triggers UAC.
+  return new Set(
+    scans.flatMap((s) => s.items.filter((i) => i.risk === "safe" && !i.meta.sizeUnknown).map((i) => i.id)),
+  );
 }
 
 export function toggleItem(sel: Set<string>, id: string): Set<string> {
