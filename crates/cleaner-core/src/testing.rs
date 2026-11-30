@@ -66,6 +66,36 @@ impl CommandRunner for FakeRunner {
     }
 }
 
+use crate::cleaner::Ctx;
+use crate::env::Env;
+use crate::settings::Settings;
+use std::sync::Arc;
+
+/// Accepts a `FakeRunner` or an `Arc<FakeRunner>` (keep a clone of the Arc to assert `calls()`).
+pub fn ctx(env: Env, runner: impl Into<Arc<FakeRunner>>) -> Ctx {
+    ctx_with(env, runner, Settings::default())
+}
+
+pub fn ctx_with(env: Env, runner: impl Into<Arc<FakeRunner>>, settings: Settings) -> Ctx {
+    let runner: Arc<FakeRunner> = runner.into();
+    Ctx::new(env, settings, runner)
+}
+
+/// Creates every Env folder on disk and returns the Env (root must already be canonical).
+pub fn materialize(root: &std::path::Path) -> Env {
+    let env = Env::rooted(root);
+    for p in [&env.user_profile, &env.local_app_data, &env.app_data, &env.temp, &env.windows_dir, &env.program_data] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    env
+}
+
+/// Writes a file of `bytes` bytes, creating parents.
+pub fn write_file(path: &std::path::Path, bytes: usize) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, vec![b'x'; bytes]).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

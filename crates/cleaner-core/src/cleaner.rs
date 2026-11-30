@@ -1,0 +1,172 @@
+use crate::command::{CommandError, CommandOutput, CommandRunner, DEFAULT_TIMEOUT};
+use crate::elevated::ElevatedAction;
+use crate::env::Env;
+use crate::model::{Availability, Category, CleanReport, CleanerInfo, Item};
+use crate::safety::{safe_remove, Safety};
+use crate::settings::Settings;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+type CachedOutput = Arc<OnceLock<Result<CommandOutput, CommandError>>>;
+
+pub struct Ctx {
+    pub env: Env,
+    pub settings: Settings,
+    pub runner: Arc<dyn CommandRunner>,
+    pub safety: Safety,
+    pub dry_run: bool,
+    notes: Mutex<Vec<String>>,
+    cache: Mutex<HashMap<String, CachedOutput>>,
+}
+
+impl Ctx {
+    pub fn new(env: Env, settings: Settings, runner: Arc<dyn CommandRunner>) -> Self {
+        let safety = Safety::new(&env, &settings.excluded_paths);
+        let dry_run = settings.dry_run;
+        Ctx { env, settings, runner, safety, dry_run, notes: Mutex::new(Vec::new()), cache: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn note(&self, line: impl Into<String>) {
+        self.notes.lock().unwrap().push(line.into());
+    }
+
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
+    }
+
+    fn cached(&self, key: String, f: impl FnOnce() -> Result<CommandOutput, CommandError>) -> Result<CommandOutput, CommandError> {
+        let cell = self.cache.lock().unwrap().entry(key).or_default().clone();
+        cell.get_or_init(f).clone()
+    }
+
+    /// For detect/scan: memoized so parallel cleaners share one `docker system df` etc.
+    pub fn run_cached(&self, program: &str, args: &[&str]) -> Result<CommandOutput, CommandError> {
+        let key = format!("{program} {}", args.join(" "));
+        self.cached(key, || self.runner.run(program, args, DEFAULT_TIMEOUT))
+    }
+
+    pub fn powershell_cached(&self, script: &str) -> Result<CommandOutput, CommandError> {
+        self.cached(format!("ps:{script}"), || self.runner.run_powershell(script, DEFAULT_TIMEOUT))
+    }
+
+    /// For clean: skipped (and logged) in dry-run.
+    pub fn run_destructive(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput, CommandError> {
+        let line = format!("{program} {}", args.join(" "));
+        if self.dry_run {
+            self.note(format!("[dry-run] would run: {line}"));
+            return Ok(CommandOutput::default());
+        }
+        let result = self.runner.run(program, args, timeout);
+        match &result {
+            Ok(out) => self.note(format!("ran: {line} (exit {})", out.code)),
+            Err(e) => self.note(format!("failed: {line}: {e}")),
+        }
+        result
+    }
+
+    pub fn remove(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) {
+        let prefix = if self.dry_run { "[dry-run] " } else { "" };
+        match safe_remove(&self.safety, path, allowed_root, self.dry_run) {
+            Err(e) => {
+                report.skipped += 1;
+                report.errors.push(e.to_string());
+                self.note(format!("refused {}: {e}", path.display()));
+            }
+            Ok(s) => {
+                report.bytes_freed += s.bytes_freed;
+                report.skipped += s.skipped;
+                if s.skipped == 0 {
+                    report.items_cleaned += 1;
+                }
+                if let Some(e) = s.first_error {
+                    report.errors.push(e);
+                }
+                self.note(format!("{prefix}removed {} ({} bytes, {} skipped)", path.display(), s.bytes_freed, s.skipped));
+            }
+        }
+    }
+
+    /// Removes every direct child of `dir`, keeping `dir` itself.
+    pub fn remove_children(&self, dir: &Path, report: &mut CleanReport) {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    self.remove(&entry.path(), dir, report);
+                }
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", dir.display())),
+        }
+    }
+}
+
+pub trait Cleaner: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    fn category(&self) -> Category;
+    fn warning(&self) -> Option<&'static str> {
+        None
+    }
+    fn detect(&self, ctx: &Ctx) -> Availability;
+    fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String>;
+    /// Cleans non-admin items in-process.
+    fn clean(&self, ctx: &Ctx, items: &[Item]) -> CleanReport;
+    /// Admin items are turned into helper actions instead of calling `clean`.
+    fn elevated_actions(&self, _ctx: &Ctx, _items: &[Item]) -> Vec<ElevatedAction> {
+        Vec::new()
+    }
+    /// Runs after everything else (vhdx compaction).
+    fn run_last(&self) -> bool {
+        false
+    }
+    fn info(&self) -> CleanerInfo {
+        CleanerInfo {
+            id: self.id().to_string(),
+            name: self.name().to_string(),
+            category: self.category(),
+            warning: self.warning().map(str::to_string),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{ctx, ctx_with, FakeRunner};
+
+    #[test]
+    fn run_cached_runs_once() {
+        let runner = Arc::new(FakeRunner::new().installed(&["docker"]).on("docker info", 0, "29"));
+        let c = ctx(Env::rooted(Path::new("/nonexistent")), runner.clone());
+        assert_eq!(c.run_cached("docker", &["info"]).unwrap().stdout, "29");
+        assert_eq!(c.run_cached("docker", &["info"]).unwrap().stdout, "29");
+        assert_eq!(runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn dry_run_skips_destructive_commands() {
+        let settings = Settings { dry_run: true, ..Default::default() };
+        let c = ctx_with(Env::rooted(Path::new("/nonexistent")), FakeRunner::new(), settings);
+        let out = c.run_destructive("npm", &["cache", "clean", "--force"], DEFAULT_TIMEOUT).unwrap();
+        assert!(out.success());
+        assert_eq!(c.take_notes(), vec!["[dry-run] would run: npm cache clean --force"]);
+    }
+
+    #[test]
+    fn remove_children_keeps_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let target = root.join("cache");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::fs::write(target.join("a.bin"), vec![0u8; 10]).unwrap();
+        std::fs::write(target.join("sub").join("b.bin"), vec![0u8; 5]).unwrap();
+        let c = ctx(Env::rooted(&root.join("env")), FakeRunner::new());
+        let mut r = CleanReport::new("x");
+        c.remove_children(&target, &mut r);
+        assert_eq!(r.bytes_freed, 15);
+        assert_eq!(r.items_cleaned, 2);
+        assert!(target.exists());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+}
