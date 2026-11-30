@@ -66,6 +66,19 @@ impl Ctx {
         result
     }
 
+    pub fn powershell_destructive(&self, script: &str, timeout: Duration) -> Result<CommandOutput, CommandError> {
+        if self.dry_run {
+            self.note(format!("[dry-run] would run PowerShell: {script}"));
+            return Ok(CommandOutput::default());
+        }
+        let result = self.runner.run_powershell(script, timeout);
+        match &result {
+            Ok(out) => self.note(format!("ran PowerShell: {script} (exit {})", out.code)),
+            Err(e) => self.note(format!("failed PowerShell: {script}: {e}")),
+        }
+        result
+    }
+
     pub fn remove(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) {
         let prefix = if self.dry_run { "[dry-run] " } else { "" };
         match safe_remove(&self.safety, path, allowed_root, self.dry_run) {
