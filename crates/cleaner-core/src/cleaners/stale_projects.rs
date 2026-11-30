@@ -8,7 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 10;
-const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", ".idea", ".vscode"];
+/// Dot-named dirs (.git, .vscode-server, .bun, .cache, ...) are tool/VCS state, never project trees:
+/// they are not descended into. Dot-named artifacts (.next, .venv, ...) are still matched by name.
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
 
 struct Rule {
     dir: &'static str,
@@ -43,7 +47,7 @@ fn is_artifact(name: &str, files: &HashSet<String>) -> bool {
 }
 
 /// Newest file mtime anywhere in the project tree. Symlinks are never followed, and artifact
-/// dirs (by name, whatever their markers) and SKIP_DIRS are not counted. None if nothing is readable.
+/// dirs (by name, whatever their markers) and dot dirs are not counted. None if nothing is readable.
 fn project_activity(project: &Path) -> Option<i64> {
     let mut newest = None;
     newest_file_mtime(project, 0, &mut newest);
@@ -62,7 +66,7 @@ fn newest_file_mtime(dir: &Path, depth: usize, newest: &mut Option<i64>) {
         }
         if ft.is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if SKIP_DIRS.contains(&name.as_str()) || RULES.iter().any(|r| r.dir == name) {
+            if is_hidden(&name) || RULES.iter().any(|r| r.dir == name) {
                 continue;
             }
             newest_file_mtime(&entry.path(), depth + 1, newest);
@@ -112,7 +116,7 @@ fn walk(dir: &Path, root: &Path, depth: usize, cutoff: i64, excluded: &[PathBuf]
             if act.is_some_and(|a| a < cutoff) {
                 out.push(Candidate { path, root: root.to_path_buf(), activity: act });
             }
-        } else if !SKIP_DIRS.contains(&name.as_str()) && name != "node_modules" {
+        } else if !is_hidden(&name) && name != "node_modules" {
             walk(&path, root, depth + 1, cutoff, excluded, out);
         }
     }
@@ -422,6 +426,31 @@ mod tests {
         assert_eq!(report.skipped, 1);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.bytes_freed, 0);
+    }
+
+    #[test]
+    fn does_not_descend_into_dot_dirs() {
+        let fx = fixture(|root| {
+            write_file(&root.join("home/.vscode-server/extensions/ext/package.json"), 1);
+            write_file(&root.join("home/.vscode-server/extensions/ext/dist/a.js"), 9);
+            write_file(&root.join("home/.bun/install/global/package.json"), 1);
+            write_file(&root.join("home/.bun/install/global/node_modules/x/index.js"), 9);
+            age_tree(&root.join("home"), 60);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    #[test]
+    fn dot_named_artifacts_are_still_matched() {
+        let fx = fixture(|root| {
+            write_file(&root.join("proj/package.json"), 1);
+            write_file(&root.join("proj/.next/cache/x"), 9);
+            age_tree(&root.join("proj"), 60);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].path.as_deref(), Some(fx.root.join("proj/.next").as_path()));
     }
 
     #[cfg(unix)]
