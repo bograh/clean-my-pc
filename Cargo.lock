@@ -352,6 +352,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleanpc-helper"
+version = "0.1.0"
+dependencies = [
+ "cleaner-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

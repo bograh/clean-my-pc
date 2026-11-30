@@ -230,6 +230,9 @@ impl Cleaner for WslCompactCleaner {
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
         let mut disks: Vec<(String, PathBuf)> = list_distros(ctx)?.into_iter().map(|d| (d.name.clone(), d.vhd_path())).collect();
         disks.push(("Docker Desktop data".to_string(), docker_data_vhd(&ctx.env)));
+        // Several distros can share one BasePath/disk; list each file once (Windows paths are case-insensitive).
+        let mut seen = std::collections::HashSet::new();
+        disks.retain(|(_, path)| seen.insert(path.to_string_lossy().to_lowercase()));
         Ok(disks
             .into_iter()
             .filter_map(|(name, path)| {
@@ -356,7 +359,7 @@ mod tests {
         let distro_dir = env.local_app_data.join("Packages/Ubuntu/LocalState");
         write_file(&distro_dir.join("ext4.vhdx"), 2048);
         write_file(&docker_data_vhd(&env), 4096);
-        let lxss = format!(r#"[{{"DistributionName":"Ubuntu","BasePath":"{}","VhdFileName":"ext4.vhdx"}}]"#, distro_dir.display());
+        let lxss = format!(r#"[{{"DistributionName":"Ubuntu","BasePath":{},"VhdFileName":"ext4.vhdx"}}]"#, serde_json::to_string(&distro_dir.display().to_string()).unwrap());
         let r = FakeRunner::new().installed(&["wsl", "powershell"]).on("Lxss", 0, &lxss);
         let c = ctx(env.clone(), r);
         let items = WslCompactCleaner.scan(&c).unwrap();
@@ -365,6 +368,20 @@ mod tests {
         assert_eq!(items[0].meta("fileSize"), Some("2048"));
         let actions = WslCompactCleaner.elevated_actions(&c, &items);
         assert_eq!(actions[1], ElevatedAction::CompactVhd { path: docker_data_vhd(&env) });
+    }
+
+    #[test]
+    fn compact_dedupes_shared_vhd_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let env = materialize(&std::fs::canonicalize(d.path()).unwrap());
+        let distro_dir = env.local_app_data.join("Packages/Ubuntu/LocalState");
+        write_file(&distro_dir.join("ext4.vhdx"), 2048);
+        let entry = |name: &str, base: String| format!(r#"{{"DistributionName":"{name}","BasePath":{base},"VhdFileName":"ext4.vhdx"}}"#);
+        let base = serde_json::to_string(&distro_dir.display().to_string()).unwrap();
+        let lxss = format!("[{},{}]", entry("Ubuntu", base.clone()), entry("Ubuntu-copy", base));
+        let r = FakeRunner::new().installed(&["wsl", "powershell"]).on("Lxss", 0, &lxss);
+        let items = WslCompactCleaner.scan(&ctx(env, r)).unwrap();
+        assert_eq!(items.len(), 1);
     }
 
     #[test]

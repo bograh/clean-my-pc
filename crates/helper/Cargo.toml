@@ -1,0 +1,15 @@
+[package]
+name = "cleanpc-helper"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cleanpc-helper"
+path = "src/main.rs"
+
+[dependencies]
+cleaner-core = { path = "../cleaner-core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
