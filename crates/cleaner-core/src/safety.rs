@@ -45,26 +45,33 @@ fn eq_ci(a: &Path, b: &Path) -> bool {
 }
 
 /// The real on-disk name of `path`'s final component inside `canon_parent`.
+/// Non-links: one canonicalize call yields the real name (case, 8.3, trailing dots).
 /// Links are never followed: they must match a directory entry by name.
 fn on_disk_name(canon_parent: &Path, path: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
     let is_link = path.symlink_metadata().ok()?.file_type().is_symlink();
-    if let Ok(entries) = std::fs::read_dir(canon_parent) {
-        for entry in entries.flatten() {
-            let n = entry.file_name();
-            if names_eq(&n, name) {
-                return Some(n);
-            }
+    if !is_link {
+        let full = canon(path)?;
+        if !eq_ci(full.parent()?, canon_parent) {
+            return None;
+        }
+        return full.file_name().map(|n| n.to_os_string());
+    }
+    // Exact name first (cheap, and right for case-sensitive directories).
+    if canon_parent.join(name).symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Some(name.to_os_string());
+    }
+    // Links only: scan for a case-insensitive match, preferring an exact one.
+    let mut ci = None;
+    for entry in std::fs::read_dir(canon_parent).ok()?.flatten() {
+        let n = entry.file_name();
+        if n == name {
+            return Some(n);
+        }
+        if ci.is_none() && names_eq(&n, name) {
+            ci = Some(n);
         }
     }
-    if is_link {
-        return None;
-    }
-    // 8.3 short names, trailing dots/spaces: let the OS resolve it.
-    let full = canon(path)?;
-    if !eq_ci(full.parent()?, canon_parent) {
-        return None;
-    }
-    full.file_name().map(|n| n.to_os_string())
+    ci
 }
 
 impl Safety {
@@ -199,6 +206,14 @@ mod tests {
         assert!(matches!(s.check(&f.env.temp.join("proj"), &f.env.temp), Err(SafetyError::Excluded(_))));
     }
 
+    /// Strip the `\\?\` verbatim prefix so Win32 path normalization applies.
+    #[cfg(windows)]
+    fn non_verbatim(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        assert!(!s.starts_with(r"\\?\UNC\"), "UNC fixture not supported");
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+    }
+
     #[cfg(windows)]
     #[test]
     fn rejects_case_variant_of_excluded() {
@@ -206,7 +221,8 @@ mod tests {
         let keep = f.env.temp.join("KeepMe");
         fs::create_dir_all(&keep).unwrap();
         let s = Safety::new(&f.env, &[keep]);
-        assert!(matches!(s.check(&f.env.temp.join("keepme"), &f.env.temp), Err(SafetyError::Excluded(_))));
+        let alias = non_verbatim(&f.env.temp.join("keepme"));
+        assert!(matches!(s.check(&alias, &f.env.temp), Err(SafetyError::Excluded(_))));
     }
 
     #[cfg(windows)]
@@ -214,7 +230,7 @@ mod tests {
     fn rejects_case_variant_of_protected() {
         let f = fixture();
         let s = Safety::new(&f.env, &[]);
-        let appdata = f.env.user_profile.join("appdata");
+        let appdata = non_verbatim(&f.env.user_profile.join("appdata"));
         assert!(matches!(s.check(&appdata, &f.env.user_profile), Err(SafetyError::Protected(_))));
     }
 
@@ -225,24 +241,45 @@ mod tests {
         let keep = f.env.temp.join("KeepMe");
         fs::create_dir_all(&keep).unwrap();
         let s = Safety::new(&f.env, &[keep]);
-        assert!(s.check(&f.env.temp.join("KeepMe."), &f.env.temp).is_err());
+        let alias = non_verbatim(&f.env.temp.join("KeepMe."));
+        assert!(alias.to_string_lossy().ends_with("KeepMe."));
+        assert!(matches!(s.check(&alias, &f.env.temp), Err(SafetyError::Excluded(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_short_name_variant_of_excluded() {
+        use std::os::windows::process::CommandExt;
+        let f = fixture();
+        let keep = f.env.temp.join("LongExcludedDirectory");
+        fs::create_dir_all(&keep).unwrap();
+        let out = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(format!("for %I in (\"{}\") do @echo %~sI", non_verbatim(&keep).display()))
+            .output()
+            .unwrap();
+        let short = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        if short.file_name() == keep.file_name() || !short.exists() {
+            return; // 8.3 name generation is disabled on this volume
+        }
+        let s = Safety::new(&f.env, &[keep]);
+        assert!(matches!(s.check(&short, &f.env.temp), Err(SafetyError::Excluded(_))));
     }
 
     #[cfg(windows)]
     #[test]
     fn junction_judged_by_location_and_target_survives() {
         let f = fixture();
-        let target = f.root.join("junction-target");
-        fs::create_dir_all(&target).unwrap();
+        let target = f.env.user_profile.clone();
         fs::write(target.join("precious.txt"), "x").unwrap();
         let link = f.env.temp.join("link");
-        let status = std::process::Command::new("cmd")
+        let out = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
             .output()
             .unwrap();
-        assert!(status.status.success(), "mklink failed: {:?}", status);
+        assert!(out.status.success(), "mklink failed: {:?}", out);
         let s = Safety::new(&f.env, &[]);
         assert_eq!(s.check(&link, &f.env.temp).unwrap(), link);
         safe_remove(&s, &link, &f.env.temp, false).unwrap();
