@@ -6,10 +6,11 @@ import Cleaning from "./screens/Cleaning";
 import ConfirmDialog from "./screens/ConfirmDialog";
 import Dashboard from "./screens/Dashboard";
 import Review from "./screens/Review";
+import SettingsScreen from "./screens/Settings";
 import Scanning from "./screens/Scanning";
 import Summary from "./screens/Summary";
 
-type Screen = "dashboard" | "scanning" | "review" | "cleaning" | "summary";
+type Screen = "dashboard" | "scanning" | "review" | "cleaning" | "summary" | "settings";
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("dashboard");
@@ -87,6 +88,7 @@ export default function App() {
     setSelection(new Set());
     setSummary(null);
     refreshHome();
+    setError(null);
     setScreen("dashboard");
   }
 
@@ -100,7 +102,7 @@ export default function App() {
           </button>
         </div>
       )}
-      {screen === "dashboard" && <Dashboard drives={drives} last={last} error={error} onScan={startScan} />}
+      {screen === "dashboard" && <Dashboard drives={drives} last={last} error={error} onScan={startScan} onSettings={() => setScreen("settings")} />}
       {screen === "scanning" && <Scanning progress={progress} onCancel={() => api.cancelScan()} />}
       {screen === "review" && (
         <>
@@ -112,12 +114,25 @@ export default function App() {
             dryRun={dryRun}
             onSelection={setSelection}
             onClean={() => setConfirming(true)}
-            onBack={() => setScreen("dashboard")}
+            onBack={() => {
+              setError(null);
+              setScreen("dashboard");
+            }}
           />
         </>
       )}
       {screen === "cleaning" && <Cleaning events={cleanEvents} names={names} />}
       {screen === "summary" && summary && <Summary summary={summary} names={names} onDone={finish} />}
+      {screen === "settings" && settings && (
+        <SettingsScreen
+          settings={settings}
+          onSaved={(s) => {
+            setSettings(s);
+            setScreen("dashboard");
+          }}
+          onBack={() => setScreen("dashboard")}
+        />
+      )}
       {confirming && (
         <ConfirmDialog
           notes={confirmationNotes(scans, selection, showAdvanced)}

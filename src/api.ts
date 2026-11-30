@@ -86,6 +86,7 @@ export interface Drive {
 
 export const getSettings = () => invoke<SettingsResponse>("get_settings");
 export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
+export const listCleaners = () => invoke<CleanerInfo[]>("list_cleaners");
 export const scan = () => invoke<CleanerScan[]>("scan");
 export const cancelScan = () => invoke<void>("cancel_scan");
 export const clean = (itemIds: string[]) => invoke<CleanSummary>("clean", { itemIds });

@@ -5,7 +5,7 @@ use cleaner_core::cleaners::wsl::default_home;
 use cleaner_core::command::{CommandRunner, RealRunner};
 use cleaner_core::engine::{self, CleanSummary, CleanerScan};
 use cleaner_core::env::Env;
-use cleaner_core::model::{CleanReport, Item};
+use cleaner_core::model::{CleanReport, CleanerInfo, Item};
 use cleaner_core::settings::Settings;
 use cleaner_core::system::{disk_info as read_disks, Drive};
 use std::collections::HashSet;
@@ -100,6 +100,11 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_cleaners() -> Vec<CleanerInfo> {
+    engine::registry().iter().map(|c| c.info()).collect()
 }
 
 #[tauri::command]
@@ -223,7 +228,7 @@ pub fn run() {
     };
     tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_settings, save_settings, scan, cancel_scan, clean, disk_info, last_summary, reveal_log])
+        .invoke_handler(tauri::generate_handler![get_settings, save_settings, list_cleaners, scan, cancel_scan, clean, disk_info, last_summary, reveal_log])
         .run(tauri::generate_context!())
         .expect("error while running Clean My PC");
 }
