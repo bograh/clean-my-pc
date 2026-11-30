@@ -62,6 +62,9 @@ impl Cleaner for CommandCacheCleaner {
 
     fn clean(&self, ctx: &Ctx, items: &[Item]) -> CleanReport {
         let mut report = CleanReport::new(self.id);
+        if items.is_empty() {
+            return report;
+        }
         let before: u64 = items.iter().map(|i| i.size_bytes).sum();
         match ctx.run_destructive(self.program, self.clean_args, DEFAULT_TIMEOUT) {
             Ok(out) if out.success() => {
@@ -205,5 +208,14 @@ mod tests {
         let report = npm().clean(&c, &items);
         assert_eq!(report.bytes_freed, 0);
         assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
+    fn clean_with_no_items_runs_nothing() {
+        let runner = Arc::new(FakeRunner::new().installed(&["npm"]));
+        let c = ctx(Env::rooted(std::path::Path::new("/x")), runner.clone());
+        let report = npm().clean(&c, &[]);
+        assert_eq!(report, CleanReport::new("npm"));
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
     }
 }

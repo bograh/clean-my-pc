@@ -170,10 +170,15 @@ impl Cleaner for DockerCleaner {
                 .iter()
                 .filter(|i| i.repository != "<none>" && i.containers == "0")
                 .map(|i| {
-                    let reference = if i.tag == "<none>" { i.id.clone() } else { format!("{}:{}", i.repository, i.tag) };
+                    // Keyed by reference so several tags of one image stay distinct; untagged rows fall back to the ID.
+                    let reference = if i.repository == "<none>" || i.tag == "<none>" {
+                        i.id.clone()
+                    } else {
+                        format!("{}:{}", i.repository, i.tag)
+                    };
                     let unique = parse_size(&i.unique_size);
                     let size = if unique > 0 { unique } else { parse_size(&i.size) };
-                    Item::new(id, &i.id, reference.clone(), size, Risk::Review).with_meta("target", reference)
+                    Item::new(id, &reference, reference.clone(), size, Risk::Review).with_meta("target", reference)
                 })
                 .collect(),
             Kind::Volumes => df
@@ -188,6 +193,9 @@ impl Cleaner for DockerCleaner {
 
     fn clean(&self, ctx: &Ctx, items: &[Item]) -> CleanReport {
         let mut report = CleanReport::new(self.id());
+        if items.is_empty() {
+            return report;
+        }
         if self.kind == Kind::BuildCache {
             let expected: u64 = items.iter().map(|i| i.size_bytes).sum();
             match ctx.run_destructive("docker", &["builder", "prune", "-af"], DEFAULT_TIMEOUT) {
@@ -201,7 +209,11 @@ impl Cleaner for DockerCleaner {
             return report;
         }
         for item in items {
-            let Some(target) = item.meta("target") else { continue };
+            let Some(target) = item.meta("target") else {
+                report.skipped += 1;
+                report.errors.push(format!("{}: missing docker reference", item.label));
+                continue;
+            };
             let args: Vec<&str> = match self.kind {
                 Kind::Containers => vec!["rm", target],
                 Kind::Volumes => vec!["volume", "rm", target],
@@ -358,5 +370,46 @@ mod tests {
         assert_eq!(report.bytes_freed, 0);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
+    fn clean_with_no_items_runs_nothing() {
+        for id in ["docker-build-cache", "docker-containers", "docker-dangling-images", "docker-unused-images", "docker-volumes"] {
+            let r = Arc::new(runner());
+            let c = ctx(env(), r.clone());
+            let report = cleaner(id).clean(&c, &[]);
+            assert_eq!(report, CleanReport::new(id));
+            assert!(r.calls().is_empty(), "{id}: {:?}", r.calls());
+        }
+    }
+
+    #[test]
+    fn multi_tagged_image_rows_get_distinct_ids() {
+        const DF2: &str = r#"{"Images": [
+          {"ID":"sha256:same","Repository":"app","Tag":"v1","Containers":"0","Size":"10MB","UniqueSize":"10MB"},
+          {"ID":"sha256:same","Repository":"app","Tag":"latest","Containers":"0","Size":"10MB","UniqueSize":"10MB"},
+          {"ID":"sha256:untag","Repository":"scratch","Tag":"<none>","Containers":"0","Size":"1MB","UniqueSize":"1MB"}
+        ]}"#;
+        let r = FakeRunner::new().installed(&["docker"]).on("docker system df -v --format json", 0, DF2);
+        let items = cleaner("docker-unused-images").scan(&ctx(env(), r)).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id, "docker-unused-images:app:v1");
+        assert_eq!(items[0].meta("target"), Some("app:v1"));
+        assert_eq!(items[1].id, "docker-unused-images:app:latest");
+        assert_eq!(items[1].meta("target"), Some("app:latest"));
+        assert_eq!(items[2].id, "docker-unused-images:sha256:untag");
+        assert_eq!(items[2].meta("target"), Some("sha256:untag"));
+    }
+
+    #[test]
+    fn item_without_target_is_skipped_with_error() {
+        let r = Arc::new(runner());
+        let c = ctx(env(), r.clone());
+        let orphan = Item::new("docker-containers", "c9", "orphan", 100, Risk::Safe);
+        let report = cleaner("docker-containers").clean(&c, &[orphan]);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.bytes_freed, 0);
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
     }
 }
