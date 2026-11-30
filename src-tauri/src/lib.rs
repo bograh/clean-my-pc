@@ -5,11 +5,11 @@ use cleaner_core::cleaners::wsl::default_home;
 use cleaner_core::command::{CommandRunner, RealRunner};
 use cleaner_core::engine::{self, CleanSummary, CleanerScan};
 use cleaner_core::env::Env;
-use cleaner_core::model::Item;
+use cleaner_core::model::{CleanReport, Item};
 use cleaner_core::settings::Settings;
 use cleaner_core::system::{disk_info as read_disks, Drive};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -72,20 +72,34 @@ fn acquire(flag: &AtomicBool) -> Result<BusyGuard<'_>, String> {
     }
 }
 
-#[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> Settings {
-    state.load_settings()
-}
-
-/// Returns the pending settings-load warning once; it is cleared after being read.
-#[tauri::command]
-fn settings_warning(state: State<'_, AppState>) -> Option<String> {
-    state.settings_warning.lock().unwrap().take()
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsResponse {
+    settings: Settings,
+    /// Set when settings.json was unreadable and reset; reported once, then cleared.
+    warning: Option<String>,
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
-    settings.save(&Settings::path(&state.env)).map_err(|e| e.to_string())
+async fn get_settings(app: AppHandle) -> Result<SettingsResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.load_settings();
+        let warning = state.settings_warning.lock().unwrap().take();
+        SettingsResponse { settings, warning }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        settings.save(&Settings::path(&state.env)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -120,15 +134,28 @@ async fn clean(app: AppHandle, item_ids: Vec<String>) -> Result<CleanSummary, St
         if selected.is_empty() {
             return Err("Nothing selected — run a scan first".into());
         }
+        let missing = wanted.len().saturating_sub(selected.len());
         let ctx = state.ctx();
         let elevator = elevator::UacElevator::new(state.runner.clone(), state.env.clone());
         let data_dir = state.data_dir();
-        let summary = engine::clean_selected(&engine::registry(), &ctx, &selected, &elevator, Some(&data_dir.join("logs")), &|event| {
+        let mut summary = engine::clean_selected(&engine::registry(), &ctx, &selected, &elevator, Some(&data_dir.join("logs")), &|event| {
             let _ = app.emit("clean-event", &event);
         });
-        let _ = std::fs::create_dir_all(&data_dir);
-        let _ = std::fs::write(data_dir.join("last-clean.json"), serde_json::to_string(&summary).unwrap_or_default());
+        let mut notes = Vec::new();
+        if missing > 0 {
+            notes.push(format!("{missing} selected items were no longer available; rescan"));
+        }
         state.last_scan.lock().unwrap().clear();
+        let saved = std::fs::create_dir_all(&data_dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| serde_json::to_string(&summary).map_err(|e| e.to_string()))
+            .and_then(|json| std::fs::write(data_dir.join("last-clean.json"), json).map_err(|e| e.to_string()));
+        if let Err(e) = saved {
+            notes.push(format!("Could not save last-clean.json: {e}"));
+        }
+        if !notes.is_empty() {
+            summary.reports.push(CleanReport { errors: notes, ..CleanReport::new("app") });
+        }
         Ok(summary)
     })
     .await
@@ -143,37 +170,60 @@ async fn disk_info(app: AppHandle) -> Vec<Drive> {
 }
 
 #[tauri::command]
-fn last_summary(state: State<'_, AppState>) -> Option<CleanSummary> {
-    let text = std::fs::read_to_string(state.data_dir().join("last-clean.json")).ok()?;
-    serde_json::from_str(&text).ok()
+async fn last_summary(app: AppHandle) -> Option<CleanSummary> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = std::fs::read_to_string(app.state::<AppState>().data_dir().join("last-clean.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Only `last-clean.json` in the data dir or files under `<data dir>\logs` may be revealed.
+fn validate_log_path(data_dir: &Path, path: &Path) -> Result<PathBuf, String> {
+    let err = || "Not a Clean My PC log file".to_string();
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(err());
+    }
+    let real = std::fs::canonicalize(path).map_err(|_| err())?;
+    let real_dir = std::fs::canonicalize(data_dir).map_err(|_| err())?;
+    let ok = real.is_file()
+        && (real == real_dir.join("last-clean.json")
+            || (real.parent().is_some() && real.starts_with(real_dir.join("logs"))));
+    if ok {
+        Ok(real)
+    } else {
+        Err(err())
+    }
 }
 
 #[tauri::command]
 fn reveal_log(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let path = Path::new(&path);
-    if !path.starts_with(state.data_dir()) || !path.is_file() {
-        return Err("Not a Clean My PC log file".into());
-    }
+    let real = validate_log_path(&state.data_dir(), Path::new(&path))?;
     std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+        .arg(format!("/select,{}", real.display()))
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
 pub fn run() {
+    let env = Env::from_process();
+    // Load once up front so a corrupt-settings warning exists before the UI's first call.
+    let (_, initial_warning) = Settings::load_checked(&Settings::path(&env));
     let state = AppState {
-        env: Env::from_process(),
+        env,
         runner: Arc::new(RealRunner),
         last_scan: Mutex::new(Vec::new()),
         cancel: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         default_roots: OnceLock::new(),
-        settings_warning: Mutex::new(None),
+        settings_warning: Mutex::new(initial_warning),
     };
     tauri::Builder::default()
         .manage(state)
-        .invoke_handler(tauri::generate_handler![get_settings, settings_warning, save_settings, scan, cancel_scan, clean, disk_info, last_summary, reveal_log])
+        .invoke_handler(tauri::generate_handler![get_settings, save_settings, scan, cancel_scan, clean, disk_info, last_summary, reveal_log])
         .run(tauri::generate_context!())
         .expect("error while running Clean My PC");
 }

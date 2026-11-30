@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Builds cleanpc-helper.exe and places it where Tauri expects the sidecar.
+# NOTE: tauri-build requires the sidecar to exist, so run this (or `npm run helper:debug`) before
+# `cargo xwin check/build -p clean-my-pc`; tauri:dev and beforeBuildCommand already do.
 set -euo pipefail
 PROFILE="${1:-release}"
 TARGET=x86_64-pc-windows-msvc

@@ -10,7 +10,7 @@
     "helper": "bash scripts/build-helper.sh release",
     "helper:debug": "bash scripts/build-helper.sh debug",
     "tauri": "tauri",
-    "tauri:dev": "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=$PWD/scripts/winrun.sh tauri dev --runner cargo-xwin --target x86_64-pc-windows-msvc"
+    "tauri:dev": "npm run helper:debug && CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=$PWD/scripts/winrun.sh tauri dev --runner cargo-xwin --target x86_64-pc-windows-msvc"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

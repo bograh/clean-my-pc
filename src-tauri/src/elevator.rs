@@ -1,4 +1,4 @@
-use cleaner_core::command::CommandRunner;
+use cleaner_core::command::{base64_utf16le, CommandRunner};
 use cleaner_core::elevated::{ActionFile, ActionResult};
 use cleaner_core::engine::Elevator;
 use cleaner_core::env::Env;
@@ -64,22 +64,30 @@ impl Elevator for UacElevator {
         }
         // Inner double quotes keep each path a single argument even if it contains spaces.
         let script = format!(
-            "$p = Start-Process -FilePath {} -ArgumentList {},{} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            "$p = Start-Process -FilePath {} -ArgumentList {},{} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode",
             ps_quote(&helper.display().to_string()),
             ps_quote(&format!("\"{}\"", input.display())),
             ps_quote(&format!("\"{}\"", output.display())),
         );
-        let outcome = self.runner.run_powershell(&script, Duration::from_secs(4 * 3600));
+        // Absolute PowerShell path (never resolved through PATH), same UTF-8 prefix as run_powershell.
+        let ps = self.env.system32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let script = format!("$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;{script}");
+        let encoded = base64_utf16le(&script);
+        let outcome = self.runner.run(
+            &ps.display().to_string(),
+            &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
+            Duration::from_secs(4 * 3600),
+        );
         let results = std::fs::read_to_string(&output)
             .ok()
             .and_then(|text| serde_json::from_str::<Vec<ActionResult>>(&text).ok());
         let _ = std::fs::remove_dir_all(&dir);
         match (results, outcome) {
             (Some(results), _) => Ok(results),
-            (None, Ok(out)) if !out.success() => Err(format!(
-                "Administrator permission was declined or the helper failed ({})",
-                out.stderr.trim()
-            )),
+            (None, Ok(out)) if !out.success() && out.stderr.contains("canceled by the user") => {
+                Err("Administrator permission was declined".into())
+            }
+            (None, Ok(out)) if !out.success() => Err(format!("The elevated helper failed ({})", out.stderr.trim())),
             (None, Ok(_)) => Err("The elevated helper did not report any results".into()),
             (None, Err(e)) => Err(e.to_string()),
         }
