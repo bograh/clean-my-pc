@@ -79,7 +79,9 @@ fn remove_inner(path: &Path, dry_run: bool, stats: &mut RemoveStats) {
     if meta.file_type().is_symlink() {
         // Remove the link itself, never its target. Directory links/junctions need remove_dir on Windows.
         if !dry_run {
-            if let Err(e) = fs::remove_file(path).or_else(|_| fs::remove_dir(path)) {
+            // Keep the first error if both attempts fail.
+            let removed = fs::remove_file(path).or_else(|first| fs::remove_dir(path).map_err(|_| first));
+            if let Err(e) = removed {
                 return stats.skip(path, e);
             }
         }
@@ -87,6 +89,7 @@ fn remove_inner(path: &Path, dry_run: bool, stats: &mut RemoveStats) {
         return;
     }
     if meta.is_dir() {
+        let skipped_before = stats.skipped;
         match fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries.flatten() {
@@ -96,7 +99,12 @@ fn remove_inner(path: &Path, dry_run: bool, stats: &mut RemoveStats) {
             Err(e) => return stats.skip(path, e),
         }
         if !dry_run {
-            let _ = fs::remove_dir(path); // fails harmlessly if something inside was skipped
+            // A failure is expected when a child was skipped; only report it when nothing else explains it.
+            if let Err(e) = fs::remove_dir(path) {
+                if stats.skipped == skipped_before {
+                    stats.skip(path, e);
+                }
+            }
         }
         return;
     }
@@ -171,9 +179,75 @@ mod tests {
     fn remove_tree_dry_run_keeps_files() {
         let d = tempfile::tempdir().unwrap();
         write(&d.path().join("t/1.bin"), 30);
+        write(&d.path().join("t/x/2.bin"), 20);
         let s = remove_tree(&d.path().join("t"), true);
-        assert_eq!(s.bytes_freed, 30);
+        assert_eq!(s.bytes_freed, 50);
+        assert_eq!(s.files_removed, 2);
+        assert_eq!(s.skipped, 0);
         assert!(d.path().join("t/1.bin").exists());
+        assert!(d.path().join("t/x/2.bin").exists());
+    }
+
+    #[test]
+    fn remove_tree_missing_path_reports_skip_without_panicking() {
+        let d = tempfile::tempdir().unwrap();
+        let s = remove_tree(&d.path().join("missing"), false);
+        assert_eq!(s.bytes_freed, 0);
+        assert_eq!(s.files_removed, 0);
+        assert_eq!(s.skipped, 1);
+        assert!(s.first_error.is_some_and(|e| e.contains("missing")));
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Makes `dir` read-only and reports whether writes into it are actually refused.
+    /// Returns false (and restores 0o700) when running as root, where mode bits are not enforced.
+    #[cfg(unix)]
+    fn make_readonly_enforced(dir: &Path) -> bool {
+        set_mode(dir, 0o500);
+        let probe = dir.join("probe");
+        if fs::write(&probe, b"").is_ok() {
+            let _ = fs::remove_file(&probe);
+            set_mode(dir, 0o700);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_reports_locked_subdir_contents() {
+        let d = tempfile::tempdir().unwrap();
+        write(&d.path().join("t/locked/f.bin"), 10);
+        let locked = d.path().join("t/locked");
+        if !make_readonly_enforced(&locked) {
+            return;
+        }
+        let s = remove_tree(&d.path().join("t"), false);
+        set_mode(&locked, 0o700);
+        assert!(s.skipped > 0);
+        assert!(s.first_error.is_some());
+        assert!(locked.join("f.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_reports_empty_dir_that_cannot_be_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let parent = d.path().join("t");
+        fs::create_dir_all(parent.join("empty")).unwrap();
+        if !make_readonly_enforced(&parent) {
+            return;
+        }
+        let s = remove_tree(&parent.join("empty"), false);
+        set_mode(&parent, 0o700);
+        assert_eq!(s.skipped, 1);
+        assert!(s.first_error.is_some());
+        assert!(parent.join("empty").exists());
     }
 
     #[test]
