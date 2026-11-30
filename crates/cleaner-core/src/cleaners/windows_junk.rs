@@ -24,6 +24,16 @@ fn old_entries_item(cleaner_id: &str, dir: &Path, ctx: &Ctx) -> Option<Item> {
     Some(Item::new(cleaner_id, "old", label, size, Risk::Safe).with_path(dir))
 }
 
+/// True if `dir` exists but cannot be listed by this (unelevated) process, e.g. C:\\Windows\\Temp.
+fn unlistable(dir: &Path) -> bool {
+    dir.is_dir() && matches!(std::fs::read_dir(dir), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Admin item standing in for a directory we are not allowed to measure; the helper sizes it while cleaning.
+fn unknown_size_admin_item(cleaner_id: &str, key: &str, label: impl Into<String>, dir: &Path, risk: Risk) -> Item {
+    Item::new(cleaner_id, key, label, 0, risk).with_path(dir).with_meta("sizeUnknown", "true").admin()
+}
+
 fn exists_or_not_installed(path: &Path) -> Availability {
     if path.is_dir() {
         Availability::Available
@@ -99,7 +109,12 @@ impl Cleaner for WindowsTempCleaner {
         exists_or_not_installed(&windows_temp(&ctx.env))
     }
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
-        Ok(old_entries_item(self.id(), &windows_temp(&ctx.env), ctx).map(Item::admin).into_iter().collect())
+        let dir = windows_temp(&ctx.env);
+        if unlistable(&dir) {
+            let label = "Windows temp files (size measured during cleaning)";
+            return Ok(vec![unknown_size_admin_item(self.id(), "old", label, &dir, Risk::Safe)]);
+        }
+        Ok(old_entries_item(self.id(), &dir, ctx).map(Item::admin).into_iter().collect())
     }
     fn clean(&self, _ctx: &Ctx, items: &[Item]) -> CleanReport {
         admin_only_report(self.id(), items)
@@ -129,6 +144,10 @@ impl Cleaner for CrashDumpsCleaner {
         Ok(dirs
             .into_iter()
             .filter_map(|(dir, admin)| {
+                if admin && unlistable(&dir) {
+                    let label = format!("{} (size measured during cleaning)", dir.display());
+                    return Some(unknown_size_admin_item(self.id(), &dir.to_string_lossy(), label, &dir, Risk::Safe));
+                }
                 let size = dir_size(&dir);
                 if size == 0 {
                     return None;
@@ -182,6 +201,10 @@ impl Cleaner for WindowsUpdateCleaner {
     }
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
         let dir = wu_download(&ctx.env);
+        if unlistable(&dir) {
+            let label = format!("{} (size measured during cleaning)", dir.display());
+            return Ok(vec![unknown_size_admin_item(self.id(), "download", label, &dir, Risk::Review)]);
+        }
         let size = dir_size(&dir);
         if size == 0 {
             return Ok(vec![]);
@@ -321,6 +344,65 @@ mod tests {
         assert_eq!(items[0].size_bytes, 70);
         assert!(items[0].requires_admin);
         assert_eq!(items[0].risk, Risk::Review);
+    }
+
+    /// chmod 000 the dir; returns false (test should skip) if permissions are not enforced (root).
+    #[cfg(unix)]
+    fn deny_listing(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read_dir(dir).is_err()
+    }
+
+    #[cfg(unix)]
+    fn restore(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_windows_temp_is_offered_as_unknown_size_admin_item() {
+        let (_d, env) = setup();
+        let wt = windows_temp(&env);
+        if !deny_listing(&wt) {
+            return;
+        }
+        let c = ctx(env, FakeRunner::new());
+        let items = WindowsTempCleaner.scan(&c).unwrap();
+        restore(&wt);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].requires_admin);
+        assert_eq!(items[0].size_bytes, 0);
+        assert_eq!(items[0].meta("sizeUnknown"), Some("true"));
+        assert_eq!(items[0].label, "Windows temp files (size measured during cleaning)");
+        assert_eq!(WindowsTempCleaner.elevated_actions(&c, &items), vec![ElevatedAction::CleanWindowsTemp { min_age_hours: 24 }]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_update_cache_and_wer_dirs_are_offered() {
+        let (_d, env) = setup();
+        let wu = wu_download(&env);
+        let wer = wer_dirs(&env)[0].clone();
+        let ok = deny_listing(&wu) & deny_listing(&wer);
+        if !ok {
+            restore(&wu);
+            restore(&wer);
+            return;
+        }
+        let c = ctx(env, FakeRunner::new());
+        let wu_items = WindowsUpdateCleaner.scan(&c).unwrap();
+        let dump_items = CrashDumpsCleaner.scan(&c).unwrap();
+        restore(&wu);
+        restore(&wer);
+        assert_eq!(wu_items.len(), 1);
+        assert!(wu_items[0].requires_admin);
+        assert_eq!(wu_items[0].meta("sizeUnknown"), Some("true"));
+        assert_eq!(dump_items.len(), 1, "{dump_items:?}");
+        assert!(dump_items[0].requires_admin);
+        assert_eq!(dump_items[0].meta("sizeUnknown"), Some("true"));
     }
 
     #[test]

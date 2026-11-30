@@ -26,6 +26,7 @@ function availabilityText(a: Availability): string | null {
 
 function sizeText(item: Item): string {
   if (item.sizeBytes > 0) return formatBytes(item.sizeBytes);
+  if (item.meta.sizeUnknown) return "size unknown";
   if (item.meta.fileSize) return `disk ${formatBytes(Number(item.meta.fileSize))}`;
   return "—";
 }
