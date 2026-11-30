@@ -15,6 +15,7 @@ type Screen = "dashboard" | "scanning" | "review" | "cleaning" | "summary" | "se
 export default function App() {
   const [screen, setScreen] = useState<Screen>("dashboard");
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [defaultRoots, setDefaultRoots] = useState<string[]>([]);
   const [drives, setDrives] = useState<Drive[]>([]);
   const [last, setLast] = useState<CleanSummary | null>(null);
   const [scans, setScans] = useState<CleanerScan[]>([]);
@@ -40,6 +41,7 @@ export default function App() {
       .getSettings()
       .then((r) => {
         setSettings(r.settings);
+        setDefaultRoots(r.defaultScanRoots);
         setWarning(r.warning);
       })
       .catch((e) => setError(String(e)));
@@ -126,9 +128,11 @@ export default function App() {
       {screen === "settings" && settings && (
         <SettingsScreen
           settings={settings}
-          onSaved={(s) => {
+          defaultScanRoots={defaultRoots}
+          onSaved={(s, leave) => {
             setSettings(s);
-            setScreen("dashboard");
+            setWarning(null);
+            if (leave) setScreen("dashboard");
           }}
           onBack={() => setScreen("dashboard")}
         />

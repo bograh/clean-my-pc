@@ -29,24 +29,34 @@ impl AppState {
         self.env.local_app_data.join("clean-my-pc")
     }
 
-    fn load_settings(&self) -> Settings {
-        let (mut settings, warning) = Settings::load_checked(&Settings::path(&self.env));
+    /// Settings as stored (scan_roots may be empty).
+    fn load_raw(&self) -> Settings {
+        let (settings, warning) = Settings::load_checked(&Settings::path(&self.env));
         if warning.is_some() {
             *self.settings_warning.lock().unwrap() = warning;
         }
+        settings
+    }
+
+    fn default_scan_roots(&self) -> Vec<PathBuf> {
+        self.default_roots
+            .get_or_init(|| {
+                let mut roots = Vec::new();
+                let code = self.env.user_profile.join("Code");
+                if code.is_dir() {
+                    roots.push(code);
+                }
+                roots.extend(default_home(self.runner.as_ref()));
+                roots
+            })
+            .clone()
+    }
+
+    /// Settings for the engine: empty scan_roots are replaced by the defaults.
+    fn load_settings(&self) -> Settings {
+        let mut settings = self.load_raw();
         if settings.scan_roots.is_empty() {
-            settings.scan_roots = self
-                .default_roots
-                .get_or_init(|| {
-                    let mut roots = Vec::new();
-                    let code = self.env.user_profile.join("Code");
-                    if code.is_dir() {
-                        roots.push(code);
-                    }
-                    roots.extend(default_home(self.runner.as_ref()));
-                    roots
-                })
-                .clone();
+            settings.scan_roots = self.default_scan_roots();
         }
         settings
     }
@@ -75,7 +85,10 @@ fn acquire(flag: &AtomicBool) -> Result<BusyGuard<'_>, String> {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsResponse {
+    /// As stored; `scan_roots` is empty when the user relies on the defaults.
     settings: Settings,
+    /// Roots the engine uses when `settings.scan_roots` is empty.
+    default_scan_roots: Vec<PathBuf>,
     /// Set when settings.json was unreadable and reset; reported once, then cleared.
     warning: Option<String>,
 }
@@ -84,19 +97,32 @@ struct SettingsResponse {
 async fn get_settings(app: AppHandle) -> Result<SettingsResponse, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let settings = state.load_settings();
+        let settings = state.load_raw();
+        let default_scan_roots = state.default_scan_roots();
         let warning = state.settings_warning.lock().unwrap().take();
-        SettingsResponse { settings, warning }
+        SettingsResponse { settings, default_scan_roots, warning }
     })
     .await
     .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+async fn save_settings(app: AppHandle, settings: Settings) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        settings.save(&Settings::path(&state.env)).map_err(|e| e.to_string())
+        let mut warnings = Vec::new();
+        for p in &settings.excluded_paths {
+            if !p.is_absolute() || !p.exists() {
+                warnings.push(format!("Excluded path not found: {} (it will not protect anything)", p.display()));
+            }
+        }
+        for p in &settings.scan_roots {
+            if !p.is_absolute() || !p.exists() {
+                warnings.push(format!("Scan folder not found: {} (it will be skipped)", p.display()));
+            }
+        }
+        settings.save(&Settings::path(&state.env)).map_err(|e| e.to_string())?;
+        Ok(warnings)
     })
     .await
     .map_err(|e| e.to_string())?

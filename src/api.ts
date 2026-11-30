@@ -74,7 +74,9 @@ export interface Settings {
 
 /** `warning` is set once when settings.json was unreadable and reset to defaults. */
 export interface SettingsResponse {
+  /** As stored; `scanRoots` is empty when the defaults are in use. */
   settings: Settings;
+  defaultScanRoots: string[];
   warning: string | null;
 }
 
@@ -85,7 +87,7 @@ export interface Drive {
 }
 
 export const getSettings = () => invoke<SettingsResponse>("get_settings");
-export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
+export const saveSettings = (settings: Settings) => invoke<string[]>("save_settings", { settings });
 export const listCleaners = () => invoke<CleanerInfo[]>("list_cleaners");
 export const scan = () => invoke<CleanerScan[]>("scan");
 export const cancelScan = () => invoke<void>("cancel_scan");

@@ -1,28 +1,30 @@
 import { useEffect, useState } from "react";
 import { listCleaners, saveSettings, type CleanerInfo, type Settings } from "../api";
+import { validateSettingsForm } from "../settingsForm";
 import { CATEGORY_LABELS, CATEGORY_ORDER } from "../selection";
-
-const toLines = (text: string) =>
-  text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
 
 interface Props {
   settings: Settings;
-  onSaved: (s: Settings) => void;
+  defaultScanRoots: string[];
+  onSaved: (s: Settings, leave: boolean) => void;
   onBack: () => void;
 }
 
-export default function SettingsScreen({ settings, onSaved, onBack }: Props) {
+export default function SettingsScreen({ settings, defaultScanRoots, onSaved, onBack }: Props) {
   const [draft, setDraft] = useState<Settings>(settings);
   const [roots, setRoots] = useState(settings.scanRoots.join("\n"));
   const [excluded, setExcluded] = useState(settings.excludedPaths.join("\n"));
   const [cleaners, setCleaners] = useState<CleanerInfo[]>([]);
+  const [staleDays, setStaleDays] = useState(String(settings.staleDays));
+  const [tempHours, setTempHours] = useState(String(settings.tempMinAgeHours));
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [warnings, setWarnings] = useState<string[]>([]);
 
   useEffect(() => {
-    listCleaners().then(setCleaners).catch(() => setCleaners([]));
+    listCleaners()
+      .then(setCleaners)
+      .catch((e) => setError(`Could not load the cleaner list: ${e}`));
   }, []);
 
   function setEnabled(id: string, enabled: boolean) {
@@ -33,18 +35,26 @@ export default function SettingsScreen({ settings, onSaved, onBack }: Props) {
   }
 
   async function save() {
-    const next: Settings = {
-      ...draft,
-      scanRoots: toLines(roots),
-      excludedPaths: toLines(excluded),
-      staleDays: Math.max(1, Math.round(draft.staleDays || 30)),
-      tempMinAgeHours: Math.max(1, Math.round(draft.tempMinAgeHours || 24)),
-    };
+    const result = validateSettingsForm({ roots, excluded, staleDays, tempMinAgeHours: tempHours });
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    const next: Settings = { ...draft, ...result.value };
+    setError(null);
+    setSaving(true);
     try {
-      await saveSettings(next);
-      onSaved(next);
+      const warns = await saveSettings(next);
+      if (warns.length === 0) {
+        onSaved(next, true);
+      } else {
+        onSaved(next, false);
+        setWarnings(warns);
+      }
     } catch (e) {
       setError(String(e));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -57,16 +67,28 @@ export default function SettingsScreen({ settings, onSaved, onBack }: Props) {
         </button>
       </div>
       {error && <div className="banner error">{error}</div>}
+      {warnings.length > 0 && (
+        <div className="banner" role="status">
+          <span>Saved, but check these:</span>
+          <ul>
+            {warnings.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <label htmlFor="roots">Project folders to scan for old build artifacts (one per line)</label>
-      <textarea id="roots" rows={3} value={roots} onChange={(e) => setRoots(e.target.value)} />
-      <p className="muted">Leave empty to use the defaults (%USERPROFILE%\Code and your WSL home).</p>
+      <textarea id="roots" rows={3} placeholder={defaultScanRoots.join("\n")} value={roots} onChange={(e) => setRoots(e.target.value)} />
+      <p className="muted">
+        Leave empty to use the defaults{defaultScanRoots.length > 0 ? `: ${defaultScanRoots.join(", ")}` : " (none were found)"}.
+      </p>
 
       <label htmlFor="stale">A project counts as inactive after this many days without changes</label>
-      <input id="stale" type="number" min={1} value={draft.staleDays} onChange={(e) => setDraft({ ...draft, staleDays: Number(e.target.value) })} />
+      <input id="stale" type="number" min={1} max={3650} value={staleDays} onChange={(e) => setStaleDays(e.target.value)} />
 
       <label htmlFor="temp">Only delete temporary files older than this many hours</label>
-      <input id="temp" type="number" min={1} value={draft.tempMinAgeHours} onChange={(e) => setDraft({ ...draft, tempMinAgeHours: Number(e.target.value) })} />
+      <input id="temp" type="number" min={1} max={3650} value={tempHours} onChange={(e) => setTempHours(e.target.value)} />
 
       <label htmlFor="excluded">Never touch these folders (one per line)</label>
       <textarea id="excluded" rows={3} value={excluded} onChange={(e) => setExcluded(e.target.value)} />
@@ -100,7 +122,7 @@ export default function SettingsScreen({ settings, onSaved, onBack }: Props) {
       })}
 
       <div className="actions">
-        <button className="primary" onClick={save}>
+        <button className="primary" onClick={save} disabled={saving}>
           Save
         </button>
         <button className="ghost" onClick={onBack}>
