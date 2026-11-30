@@ -9,7 +9,16 @@ pub struct PathCacheCleaner {
     pub id: &'static str,
     pub name: &'static str,
     pub risk: Risk,
+    pub category: Category,
+    pub warning: Option<&'static str>,
     pub targets: fn(&Env) -> Vec<PathBuf>,
+}
+
+impl PathCacheCleaner {
+    /// A developer cache with no warning.
+    pub fn dev(id: &'static str, name: &'static str, risk: Risk, targets: fn(&Env) -> Vec<PathBuf>) -> Self {
+        PathCacheCleaner { id, name, risk, category: Category::DevCaches, warning: None, targets }
+    }
 }
 
 impl Cleaner for PathCacheCleaner {
@@ -20,7 +29,10 @@ impl Cleaner for PathCacheCleaner {
         self.name
     }
     fn category(&self) -> Category {
-        Category::DevCaches
+        self.category
+    }
+    fn warning(&self) -> Option<&'static str> {
+        self.warning
     }
     fn detect(&self, ctx: &Ctx) -> Availability {
         if (self.targets)(&ctx.env).iter().any(|p| p.exists()) {
@@ -61,33 +73,13 @@ impl Cleaner for PathCacheCleaner {
 
 pub fn all() -> Vec<Box<dyn Cleaner>> {
     vec![
-        Box::new(PathCacheCleaner {
-            id: "cargo",
-            name: "Cargo registry & git cache",
-            risk: Risk::Safe,
-            targets: |e| {
-                let c = e.user_profile.join(".cargo");
-                vec![c.join("registry").join("cache"), c.join("registry").join("src"), c.join("git").join("checkouts")]
-            },
-        }),
-        Box::new(PathCacheCleaner {
-            id: "npx",
-            name: "npx package cache",
-            risk: Risk::Safe,
-            targets: |e| vec![e.local_app_data.join("npm-cache").join("_npx")],
-        }),
-        Box::new(PathCacheCleaner {
-            id: "maven",
-            name: "Maven local repository",
-            risk: Risk::Review,
-            targets: |e| vec![e.user_profile.join(".m2").join("repository")],
-        }),
-        Box::new(PathCacheCleaner {
-            id: "gradle",
-            name: "Gradle caches",
-            risk: Risk::Review,
-            targets: |e| vec![e.user_profile.join(".gradle").join("caches")],
-        }),
+        Box::new(PathCacheCleaner::dev("cargo", "Cargo registry & git cache", Risk::Safe, |e| {
+            let c = e.user_profile.join(".cargo");
+            vec![c.join("registry").join("cache"), c.join("registry").join("src"), c.join("git").join("checkouts")]
+        })),
+        Box::new(PathCacheCleaner::dev("npx", "npx package cache", Risk::Safe, |e| vec![e.local_app_data.join("npm-cache").join("_npx")])),
+        Box::new(PathCacheCleaner::dev("maven", "Maven local repository", Risk::Review, |e| vec![e.user_profile.join(".m2").join("repository")])),
+        Box::new(PathCacheCleaner::dev("gradle", "Gradle caches", Risk::Review, |e| vec![e.user_profile.join(".gradle").join("caches")])),
     ]
 }
 

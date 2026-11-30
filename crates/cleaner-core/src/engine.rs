@@ -1,5 +1,5 @@
 use crate::cleaner::{Cleaner, Ctx};
-use crate::cleaners::{command_cache, docker, path_cache, stale_projects, windows_junk, wsl};
+use crate::cleaners::{apps, command_cache, docker, path_cache, stale_projects, windows_junk, wsl};
 use crate::elevated::{ActionFile, ActionRequest, ActionResult};
 use crate::fsutil::now_ms;
 use crate::model::{Availability, CleanReport, CleanerInfo, Item};
@@ -15,6 +15,7 @@ pub fn registry() -> Vec<Box<dyn Cleaner>> {
     let mut all = Vec::new();
     all.extend(path_cache::all());
     all.extend(command_cache::all());
+    all.extend(apps::all());
     all.extend(docker::all());
     all.extend(stale_projects::all());
     all.extend(windows_junk::all());
@@ -50,11 +51,39 @@ pub enum CleanEvent {
 #[serde(rename_all = "camelCase")]
 pub struct CleanSummary {
     pub reports: Vec<CleanReport>,
+    /// Everything the cleaners removed, including space inside WSL/Docker virtual disks.
     pub total_freed: u64,
+    /// Part of `total_freed` that was inside virtual disks: Windows gets it back only after compacting.
+    #[serde(default)]
+    pub virtual_disk_freed: u64,
+    /// Bytes compacting virtual disks returned to Windows (part of `total_freed`, not of `virtual_disk_freed`).
+    #[serde(default)]
+    pub compacted: u64,
+    /// Free space on the Windows drive measured before and after cleaning (set by the app).
+    #[serde(default)]
+    pub free_space: Option<FreeSpaceChange>,
     pub dry_run: bool,
     pub log_path: Option<PathBuf>,
     pub finished_at_ms: i64,
 }
+
+impl CleanSummary {
+    /// What left the Windows drive: everything except space freed inside virtual disks.
+    pub fn host_freed(&self) -> u64 {
+        self.total_freed.saturating_sub(self.virtual_disk_freed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreeSpaceChange {
+    pub drive: String,
+    pub before: u64,
+    pub after: u64,
+}
+
+/// Cleaner id of the virtual disk compactor; its freed bytes are real Windows-drive space.
+pub const COMPACT_CLEANER_ID: &str = "wsl-compact";
 
 pub trait Elevator: Send + Sync {
     fn run(&self, file: &ActionFile) -> Result<Vec<ActionResult>, String>;
@@ -121,12 +150,27 @@ pub fn clean_selected(
         let (admin, normal): (Vec<Item>, Vec<Item>) = items.iter().cloned().partition(|i| i.requires_admin);
         if !normal.is_empty() {
             on_event(CleanEvent::Started { cleaner_id: cleaner.id().to_string() });
-            let report = catch_unwind(AssertUnwindSafe(|| cleaner.clean(ctx, &normal))).unwrap_or_else(|_| {
-                let mut r = CleanReport::new(cleaner.id());
-                r.skipped = normal.len();
-                r.errors.push("Cleaner crashed unexpectedly".into());
-                r
-            });
+            // Items inside virtual disks are cleaned in their own call so their bytes are known exactly.
+            let (in_vhd, on_host): (Vec<Item>, Vec<Item>) = normal.into_iter().partition(|i| i.virtual_disk().is_some());
+            let mut report = CleanReport::new(cleaner.id());
+            for (group, virtual_disk) in [(on_host, false), (in_vhd, true)] {
+                if group.is_empty() {
+                    continue;
+                }
+                let part = catch_unwind(AssertUnwindSafe(|| cleaner.clean(ctx, &group))).unwrap_or_else(|_| {
+                    let mut r = CleanReport::new(cleaner.id());
+                    r.skipped = group.len();
+                    r.errors.push("Cleaner crashed unexpectedly".into());
+                    r
+                });
+                report.bytes_freed += part.bytes_freed;
+                report.items_cleaned += part.items_cleaned;
+                report.skipped += part.skipped;
+                report.errors.extend(part.errors);
+                if virtual_disk {
+                    report.virtual_disk_bytes += part.bytes_freed;
+                }
+            }
             on_event(CleanEvent::Finished { report: report.clone() });
             reports.push(report);
         }
@@ -264,6 +308,9 @@ pub fn clean_selected(
     let log_path = log_dir.and_then(|dir| write_log(dir, &notes, &reports, ctx.dry_run));
     CleanSummary {
         total_freed: reports.iter().map(|r| r.bytes_freed).sum(),
+        virtual_disk_freed: reports.iter().map(|r| r.virtual_disk_bytes).sum(),
+        compacted: reports.iter().filter(|r| r.cleaner_id == COMPACT_CLEANER_ID).map(|r| r.bytes_freed).sum(),
+        free_space: None,
         reports,
         dry_run: ctx.dry_run,
         log_path,
@@ -281,7 +328,8 @@ fn write_log(dir: &Path, notes: &[String], reports: &[CleanReport], dry_run: boo
     }
     writeln!(f, "--- summary ---").ok()?;
     for r in reports {
-        writeln!(f, "{}: freed {} bytes, cleaned {}, skipped {}", r.cleaner_id, r.bytes_freed, r.items_cleaned, r.skipped).ok()?;
+        let vhd = if r.virtual_disk_bytes > 0 { format!(" ({} inside virtual disks)", r.virtual_disk_bytes) } else { String::new() };
+        writeln!(f, "{}: freed {} bytes{vhd}, cleaned {}, skipped {}", r.cleaner_id, r.bytes_freed, r.items_cleaned, r.skipped).ok()?;
         for e in &r.errors {
             writeln!(f, "  error: {e}").ok()?;
         }
@@ -418,7 +466,7 @@ mod tests {
         let reg = registry();
         let ids: HashSet<&str> = reg.iter().map(|c| c.id()).collect();
         assert_eq!(ids.len(), reg.len());
-        assert_eq!(reg.len(), 23);
+        assert_eq!(reg.len(), 33);
     }
 
     #[test]
@@ -465,6 +513,38 @@ mod tests {
         assert_eq!(summary.reports[1].errors.len(), 1);
         assert_eq!(summary.total_freed, 20);
         assert_eq!(*a_cleaned.lock().unwrap(), vec!["a:0".to_string(), "a:2".to_string()]);
+    }
+
+    #[test]
+    fn virtual_disk_items_are_counted_separately_from_host_space() {
+        let mut a = FakeCleaner::new("a", 3);
+        a.items[1] = a.items[1].clone().in_virtual_disk("Ubuntu");
+        a.items[2] = a.items[2].clone().in_virtual_disk(crate::model::DOCKER_DISK);
+        let a_cleaned = a.cleaned.clone();
+        let cleaners = boxed(vec![a]);
+        let c = test_ctx();
+        let scans = scan_all(&cleaners, &c, &AtomicBool::new(false), &|_| {});
+        let events = Mutex::new(Vec::new());
+        let summary = clean_selected(&cleaners, &c, &scans[0].items, &elevator(true), None, &|e| events.lock().unwrap().push(e));
+        assert_eq!(summary.reports.len(), 1);
+        let r = &summary.reports[0];
+        assert_eq!((r.bytes_freed, r.virtual_disk_bytes, r.items_cleaned), (30, 20, 3));
+        assert_eq!((summary.total_freed, summary.virtual_disk_freed, summary.host_freed()), (30, 20, 10));
+        assert_eq!(a_cleaned.lock().unwrap().len(), 3);
+        // One started and one finished event, whatever the split.
+        assert_eq!(events.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn compactor_bytes_are_reported_as_compacted() {
+        let mut compact = FakeCleaner::new(COMPACT_CLEANER_ID, 1).admin();
+        compact.last = true;
+        let cleaners = boxed(vec![compact]);
+        let c = test_ctx();
+        let scans = scan_all(&cleaners, &c, &AtomicBool::new(false), &|_| {});
+        let summary = clean_selected(&cleaners, &c, &scans[0].items, &elevator(true), None, &|_| {});
+        assert_eq!(summary.compacted, 100);
+        assert_eq!(summary.host_freed(), 100);
     }
 
     #[test]

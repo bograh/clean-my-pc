@@ -1,6 +1,8 @@
 # Clean My PC
 
-Windows desktop app that frees disk space used by developer tools and system junk: Docker build cache/images/containers/volumes, npm/npx/yarn/pnpm/pip/Go/Cargo/Maven/Gradle caches, build folders in inactive projects (Windows and WSL), Windows temp/crash dumps/update cache/Recycle Bin, caches inside WSL distros, and WSL/Docker virtual disks that never shrink on their own.
+Windows desktop app that frees disk space used by developer tools and system junk: Docker build cache/images/containers/volumes, npm/npx/yarn/pnpm/pip/Go/Cargo/Maven/Gradle/NuGet caches, VS Code/Cursor and JetBrains IDE caches, browser/Teams/Slack/Discord caches, build folders in inactive projects (Windows and WSL), Windows temp/crash dumps/update cache/thumbnail cache/Recycle Bin, caches and old logs inside WSL distros, and WSL/Docker virtual disks that never shrink on their own.
+
+Space freed inside WSL or Docker (their caches, images, WSL project folders) lives in a virtual disk file, so Windows only gets it back once that disk is shrunk. The Summary reports it separately from what actually left the Windows drive, shows the measured change in free space, and the confirm dialog offers to add the shrink step when it is missing.
 
 Flow: **Scan → Review → Confirm → Clean → Summary**. Safe items are pre-selected (except items whose size is unknown); risky ones never are. Admin-only work runs in a separate helper after a UAC prompt; the app itself never runs elevated. Dry-run mode is in Settings. The installer installs per-machine (Program Files) and asks for admin once.
 

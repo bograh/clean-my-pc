@@ -3,6 +3,7 @@ import { formatAge, formatBytes } from "../format";
 import { Icon } from "../icons";
 import { CATEGORY_LABELS, CATEGORY_ORDER } from "../selection";
 import { CATEGORY_BLURB, CATEGORY_ICON, Callout, Meter } from "../ui";
+import { hostFreed } from "../summary";
 
 interface Props {
   drives: Drive[];
@@ -29,7 +30,7 @@ export default function Dashboard({ drives, last, dryRun, error, onScan }: Props
               Last clean {formatAge(last.finishedAtMs)}
               <span className="dot" />
               <span className="accent-text">
-                {formatBytes(last.totalFreed)} {last.dryRun ? "found" : "freed"}
+                {formatBytes(hostFreed(last))} {last.dryRun ? "found" : "freed"}
               </span>
             </>
           ) : (

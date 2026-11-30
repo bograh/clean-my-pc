@@ -3,7 +3,7 @@ mod elevator;
 use cleaner_core::cleaner::Ctx;
 use cleaner_core::cleaners::wsl::default_home;
 use cleaner_core::command::{CommandRunner, RealRunner};
-use cleaner_core::engine::{self, CleanSummary, CleanerScan};
+use cleaner_core::engine::{self, CleanSummary, CleanerScan, FreeSpaceChange};
 use cleaner_core::env::Env;
 use cleaner_core::model::{CleanReport, CleanerInfo, Item};
 use cleaner_core::settings::Settings;
@@ -169,9 +169,15 @@ async fn clean(app: AppHandle, item_ids: Vec<String>) -> Result<CleanSummary, St
         let ctx = state.ctx();
         let elevator = elevator::UacElevator::new(state.runner.clone(), state.env.clone());
         let data_dir = state.data_dir();
+        // Measured, not computed: the honest answer to "how much did my drive gain?".
+        let system_drive = system_drive(&state.env);
+        let free_before = free_space(state.runner.as_ref(), &system_drive);
         let mut summary = engine::clean_selected(&engine::registry(), &ctx, &selected, &elevator, Some(&data_dir.join("logs")), &|event| {
             let _ = app.emit("clean-event", &event);
         });
+        if let (Some(before), Some(after)) = (free_before, free_space(state.runner.as_ref(), &system_drive)) {
+            summary.free_space = Some(FreeSpaceChange { drive: system_drive, before, after });
+        }
         let mut notes = Vec::new();
         if missing > 0 {
             notes.push(format!("{missing} selected items were no longer available; rescan"));
@@ -191,6 +197,15 @@ async fn clean(app: AppHandle, item_ids: Vec<String>) -> Result<CleanSummary, St
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Drive letter of the Windows install ("C:").
+fn system_drive(env: &Env) -> String {
+    env.windows_dir.to_string_lossy().chars().take(2).collect::<String>().to_uppercase()
+}
+
+fn free_space(runner: &dyn CommandRunner, drive: &str) -> Option<u64> {
+    read_disks(runner).into_iter().find(|d| d.device_id.eq_ignore_ascii_case(drive)).map(|d| d.free_space)
 }
 
 #[tauri::command]

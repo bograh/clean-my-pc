@@ -8,6 +8,7 @@ import {
   selectedIds,
   selectedTotal,
   setCleaner,
+  shrinkSuggestion,
   toggleItem,
 } from "./selection";
 
@@ -89,5 +90,58 @@ describe("selection", () => {
     expect(notes.riskyItems.map((i) => i.id)).toEqual(["stale-projects:a", "wsl-compact:ubuntu"]);
     expect(notes.needsAdmin).toBe(true);
     expect(notes.warnings).toEqual(["shuts down WSL"]);
+  });
+});
+
+describe("shrinkSuggestion", () => {
+  const inDisk = (i: Item, disk: string): Item => ({ ...i, meta: { ...i.meta, virtualDisk: disk } });
+  const vscans: CleanerScan[] = [
+    {
+      info: { id: "wsl-caches", name: "WSL caches", category: "wsl", warning: null },
+      availability: { state: "available" },
+      items: [inDisk(item("wsl-caches", "Ubuntu:npm", "safe", 500), "Ubuntu")],
+      error: null,
+    },
+    {
+      info: { id: "docker-build-cache", name: "Build cache", category: "docker", warning: null },
+      availability: { state: "available" },
+      items: [inDisk(item("docker-build-cache", "all", "safe", 300), "docker")],
+      error: null,
+    },
+    {
+      info: { id: "npm", name: "npm", category: "devCaches", warning: null },
+      availability: { state: "available" },
+      items: [item("npm", "cache", "safe", 50)],
+      error: null,
+    },
+    {
+      info: { id: "wsl-compact", name: "Shrink", category: "wsl", warning: null },
+      availability: { state: "available" },
+      items: [
+        inDisk(item("wsl-compact", "ubuntu", "review", 0, true), "Ubuntu"),
+        inDisk(item("wsl-compact", "docker", "review", 0, true), "docker"),
+        inDisk(item("wsl-compact", "debian", "review", 0, true), "Debian"),
+      ],
+      error: null,
+    },
+  ];
+
+  it("offers to shrink exactly the disks holding selected space", () => {
+    const sel = new Set(["wsl-caches:Ubuntu:npm", "docker-build-cache:all", "npm:cache"]);
+    const s = shrinkSuggestion(vscans, sel, false);
+    expect(s.bytes).toBe(800);
+    expect(s.compactItems.map((i) => i.id)).toEqual(["wsl-compact:ubuntu", "wsl-compact:docker"]);
+  });
+
+  it("does not count disks that are already being shrunk", () => {
+    const sel = new Set(["wsl-caches:Ubuntu:npm", "docker-build-cache:all", "wsl-compact:ubuntu"]);
+    const s = shrinkSuggestion(vscans, sel, false);
+    expect(s.bytes).toBe(300);
+    expect(s.compactItems.map((i) => i.id)).toEqual(["wsl-compact:docker"]);
+  });
+
+  it("is empty when nothing selected lives in a virtual disk", () => {
+    const s = shrinkSuggestion(vscans, new Set(["npm:cache"]), false);
+    expect(s).toEqual({ bytes: 0, compactItems: [] });
   });
 });

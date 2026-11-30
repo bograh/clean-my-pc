@@ -201,6 +201,7 @@ export default function App() {
           dryRun={dryRun}
           onCancel={() => setConfirming(false)}
           onConfirm={startClean}
+          onAdd={(ids) => setSelection((sel) => new Set([...sel, ...ids]))}
         />
       )}
     </div>

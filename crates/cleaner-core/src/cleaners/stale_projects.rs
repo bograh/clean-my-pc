@@ -1,6 +1,6 @@
 use crate::cleaner::{Cleaner, Ctx};
 use crate::fsutil::{dir_size, display_path, mtime_ms, now_ms};
-use crate::model::{Availability, Category, CleanReport, Item, Risk};
+use crate::model::{wsl_distro_of, Availability, Category, CleanReport, Item, Risk};
 use crate::safety::starts_with_ci;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -160,10 +160,14 @@ impl Cleaner for StaleProjectsCleaner {
             .map(|c| {
                 let name = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let project = c.path.parent().map(display_path).unwrap_or_default();
-                Item::new(self.id(), &c.path.to_string_lossy(), format!("{name} in {project}"), dir_size(&c.path), Risk::Review)
+                let item = Item::new(self.id(), &c.path.to_string_lossy(), format!("{name} in {project}"), dir_size(&c.path), Risk::Review)
                     .with_path(&c.path)
                     .with_modified(c.activity)
-                    .with_meta("root", c.root.to_string_lossy())
+                    .with_meta("root", c.root.to_string_lossy());
+                match wsl_distro_of(&c.path) {
+                    Some(distro) => item.in_virtual_disk(&distro),
+                    None => item,
+                }
             })
             .filter(|i| i.size_bytes > 0)
             .collect())

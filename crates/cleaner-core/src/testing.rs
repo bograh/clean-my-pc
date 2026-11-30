@@ -30,6 +30,12 @@ impl FakeRunner {
         self
     }
 
+    /// Like `on`, with a chosen stderr.
+    pub fn on_stderr(self, key: &str, code: i32, stderr: &str) -> Self {
+        self.responses.lock().unwrap().push((key.to_string(), CommandOutput { code, stdout: String::new(), stderr: stderr.to_string() }));
+        self
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }

@@ -2,6 +2,7 @@ import type { CleanSummary, Drive } from "./api";
 import { formatAge, formatBytes } from "./format";
 import { Icon, type IconName } from "./icons";
 import { Meter } from "./ui";
+import { hostFreed } from "./summary";
 
 export type NavTarget = "dashboard" | "review" | "settings";
 
@@ -91,7 +92,7 @@ export default function Sidebar({ active, busy, canReview, canSettings, drives, 
               Last clean {formatAge(last.finishedAtMs)}
               <br />
               <span className="faint">
-                {formatBytes(last.totalFreed)} {last.dryRun ? "found (dry run)" : "freed"}
+                {formatBytes(hostFreed(last))} {last.dryRun ? "found (dry run)" : "freed"}
               </span>
             </span>
           ) : (

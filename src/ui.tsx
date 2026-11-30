@@ -10,14 +10,16 @@ export const CATEGORY_ICON: Record<Category, IconName> = {
   staleProjects: "folder",
   windows: "monitor",
   wsl: "terminal",
+  apps: "globe",
 };
 
 export const CATEGORY_BLURB: Record<Category, string> = {
-  devCaches: "npm, yarn, pnpm, pip, Go, Cargo, Maven and Gradle caches that rebuild on demand.",
+  devCaches: "Package caches (npm, pnpm, pip, Go, Cargo, Maven, Gradle, NuGet) and editor/IDE caches that rebuild on demand.",
   docker: "Build cache, unused images, stopped containers and volumes.",
   staleProjects: "node_modules, target and other build folders in projects you haven't touched.",
   windows: "Temp files, crash dumps, update leftovers and the Recycle Bin.",
   wsl: "Caches inside your distros, plus compacting virtual disks that never shrink.",
+  apps: "Browser, Teams, Slack and Discord caches that apps re-download on demand.",
 };
 
 export function RiskBadge({ item }: { item: Item }) {

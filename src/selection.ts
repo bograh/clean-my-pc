@@ -1,8 +1,9 @@
-import type { Category, CleanerScan, Item } from "./api";
+import { COMPACT_CLEANER_ID, VIRTUAL_DISK, type Category, type CleanerScan, type Item } from "./api";
 
-export const CATEGORY_ORDER: Category[] = ["devCaches", "docker", "staleProjects", "windows", "wsl"];
+export const CATEGORY_ORDER: Category[] = ["devCaches", "docker", "staleProjects", "apps", "windows", "wsl"];
 export const CATEGORY_LABELS: Record<Category, string> = {
   devCaches: "Developer caches",
+  apps: "Apps & browsers",
   docker: "Docker",
   staleProjects: "Inactive projects",
   windows: "Windows",
@@ -63,12 +64,30 @@ export function groupByCategory(scans: CleanerScan[]) {
   })).filter((g) => g.scans.length > 0);
 }
 
+/**
+ * Selected space that sits inside WSL/Docker virtual disks whose shrink item is not selected:
+ * deleting it frees nothing on the Windows drive until that disk is compacted.
+ */
+export function shrinkSuggestion(scans: CleanerScan[], sel: Set<string>, showAdvanced: boolean) {
+  const items = selectedItems(scans, sel, showAdvanced);
+  const compactable = scans.filter((s) => s.info.id === COMPACT_CLEANER_ID).flatMap((s) => visibleItems(s, showAdvanced));
+  const shrinking = new Set(compactable.filter((c) => sel.has(c.id)).map((c) => c.meta[VIRTUAL_DISK]));
+  const stranded = items.filter((i) => i.cleanerId !== COMPACT_CLEANER_ID && i.meta[VIRTUAL_DISK] && !shrinking.has(i.meta[VIRTUAL_DISK]));
+  const disks = new Set(stranded.map((i) => i.meta[VIRTUAL_DISK]));
+  return {
+    bytes: stranded.reduce((sum, i) => sum + i.sizeBytes, 0),
+    /** Shrink items that would return that space; may be empty (e.g. WSL disk not found). */
+    compactItems: compactable.filter((c) => disks.has(c.meta[VIRTUAL_DISK]) && !sel.has(c.id)),
+  };
+}
+
 export function confirmationNotes(scans: CleanerScan[], sel: Set<string>, showAdvanced: boolean) {
   const items = selectedItems(scans, sel, showAdvanced);
   const cleanerIds = new Set(items.map((i) => i.cleanerId));
   return {
     riskyItems: items.filter((i) => i.risk !== "safe"),
     needsAdmin: items.some((i) => i.requiresAdmin),
+    shrink: shrinkSuggestion(scans, sel, showAdvanced),
     warnings: scans
       .filter((s) => cleanerIds.has(s.info.id) && s.info.warning)
       .map((s) => s.info.warning as string),

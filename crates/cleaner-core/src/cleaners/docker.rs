@@ -1,6 +1,6 @@
 use crate::cleaner::{Cleaner, Ctx};
 use crate::command::DEFAULT_TIMEOUT;
-use crate::model::{Availability, Category, CleanReport, Item, Risk};
+use crate::model::{Availability, Category, CleanReport, Item, Risk, DOCKER_DISK};
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,7 +192,8 @@ impl Cleaner for DockerCleaner {
                 .map(|v| Item::new(id, &v.name, v.name.clone(), parse_size(&v.size), Risk::Dangerous).with_meta("target", &v.name))
                 .collect(),
         };
-        Ok(items)
+        // Docker's data lives in Docker Desktop's virtual disk, not directly on the Windows drive.
+        Ok(items.into_iter().map(|i| i.in_virtual_disk(DOCKER_DISK)).collect())
     }
 
     fn clean(&self, ctx: &Ctx, items: &[Item]) -> CleanReport {
@@ -226,6 +227,11 @@ impl Cleaner for DockerCleaner {
             match ctx.run_destructive("docker", &args, DEFAULT_TIMEOUT) {
                 Ok(out) if out.success() => {
                     report.bytes_freed += item.size_bytes;
+                    report.items_cleaned += 1;
+                }
+                // Already gone (removed elsewhere, or a stale `docker system df` row): nothing to do.
+                Ok(out) if out.stderr.contains("No such") => {
+                    ctx.note(format!("{} was already gone: {}", item.label, out.stderr.trim()));
                     report.items_cleaned += 1;
                 }
                 Ok(out) => {
@@ -374,6 +380,25 @@ mod tests {
         assert_eq!(report.bytes_freed, 0);
         assert_eq!(report.skipped, 1);
         assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
+    fn already_removed_container_counts_as_cleaned_without_error() {
+        let r = runner().on_stderr("docker rm c1", 1, "Error response from daemon: No such container: c1");
+        let c = ctx(env(), r);
+        let item = Item::new("docker-containers", "c1", "web", 100, Risk::Safe).with_meta("target", "c1");
+        let report = cleaner("docker-containers").clean(&c, &[item]);
+        assert_eq!((report.items_cleaned, report.skipped, report.bytes_freed), (1, 0, 0));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn scanned_items_are_marked_as_inside_dockers_virtual_disk() {
+        for id in ["docker-build-cache", "docker-containers", "docker-dangling-images", "docker-unused-images", "docker-volumes"] {
+            let items = cleaner(id).scan(&ctx(env(), runner())).unwrap();
+            assert!(!items.is_empty(), "{id}");
+            assert!(items.iter().all(|i| i.virtual_disk() == Some(DOCKER_DISK)), "{id}");
+        }
     }
 
     #[test]

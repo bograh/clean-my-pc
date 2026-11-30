@@ -10,6 +10,7 @@ pub enum Category {
     StaleProjects,
     Windows,
     Wsl,
+    Apps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -76,6 +77,30 @@ impl Item {
     pub fn meta(&self, key: &str) -> Option<&str> {
         self.meta.get(key).map(String::as_str)
     }
+    /// Marks the item as living inside a virtual disk (`key` names the disk: a distro or "docker").
+    pub fn in_virtual_disk(self, key: &str) -> Self {
+        self.with_meta(VIRTUAL_DISK, key)
+    }
+    pub fn virtual_disk(&self) -> Option<&str> {
+        self.meta(VIRTUAL_DISK)
+    }
+}
+
+/// Item meta key naming the virtual disk an item lives in (or, on compact items, the disk compacted).
+pub const VIRTUAL_DISK: &str = "virtualDisk";
+/// Virtual disk key for Docker Desktop's data disk.
+pub const DOCKER_DISK: &str = "docker";
+
+/// Distro name for a path inside WSL (`\\wsl.localhost\Ubuntu\...`, `\\wsl$\Ubuntu\...`, verbatim forms too).
+pub fn wsl_distro_of(path: &std::path::Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let rest = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\"))?;
+    let (host, rest) = rest.split_once('\\')?;
+    if !(host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")) {
+        return None;
+    }
+    let distro = rest.split('\\').next()?;
+    (!distro.is_empty()).then(|| distro.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -86,6 +111,10 @@ pub struct CleanReport {
     pub items_cleaned: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// Part of `bytes_freed` that was inside a WSL/Docker virtual disk. Windows only gets that
+    /// space back once the disk is compacted.
+    #[serde(default)]
+    pub virtual_disk_bytes: u64,
 }
 
 impl CleanReport {
@@ -131,6 +160,16 @@ mod tests {
             serde_json::to_value(Availability::Unavailable("down".into())).unwrap(),
             json!({"state": "unavailable", "reason": "down"})
         );
+    }
+
+    #[test]
+    fn wsl_distro_from_unc_paths() {
+        use std::path::Path;
+        assert_eq!(wsl_distro_of(Path::new(r"\\wsl.localhost\Ubuntu\home\me\x")), Some("Ubuntu".into()));
+        assert_eq!(wsl_distro_of(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu-22.04\home")), Some("Ubuntu-22.04".into()));
+        assert_eq!(wsl_distro_of(Path::new(r"\\wsl$\Debian\home")), Some("Debian".into()));
+        assert_eq!(wsl_distro_of(Path::new(r"\\server\share\x")), None);
+        assert_eq!(wsl_distro_of(Path::new(r"C:\Users\me")), None);
     }
 
     #[test]

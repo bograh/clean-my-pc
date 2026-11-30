@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Risk = "safe" | "review" | "dangerous";
-export type Category = "devCaches" | "docker" | "staleProjects" | "windows" | "wsl";
+export type Category = "devCaches" | "docker" | "staleProjects" | "windows" | "wsl" | "apps";
 export type Availability =
   | { state: "available" }
   | { state: "notInstalled" }
@@ -44,6 +44,8 @@ export interface CleanReport {
   itemsCleaned: number;
   skipped: number;
   errors: string[];
+  /** Part of `bytesFreed` that was inside a WSL/Docker virtual disk (absent in older saved summaries). */
+  virtualDiskBytes?: number;
 }
 
 export type CleanEvent =
@@ -54,9 +56,27 @@ export type CleanEvent =
 /** `clean` may append a report with this cleanerId carrying app-level notes in `errors`. */
 export const APP_REPORT_ID = "app";
 
+export interface FreeSpaceChange {
+  drive: string;
+  before: number;
+  after: number;
+}
+
+/** Item meta key naming the virtual disk an item lives in; on compact items, the disk compacted. */
+export const VIRTUAL_DISK = "virtualDisk";
+/** Cleaner that compacts WSL/Docker virtual disks. */
+export const COMPACT_CLEANER_ID = "wsl-compact";
+
 export interface CleanSummary {
   reports: CleanReport[];
+  /** Everything removed, including space inside virtual disks. */
   totalFreed: number;
+  /** Part of `totalFreed` inside virtual disks (absent in older saved summaries). */
+  virtualDiskFreed?: number;
+  /** Bytes that compacting virtual disks returned to Windows. */
+  compacted?: number;
+  /** Measured free space on the Windows drive before and after. */
+  freeSpace?: FreeSpaceChange | null;
   dryRun: boolean;
   logPath: string | null;
   finishedAtMs: number;

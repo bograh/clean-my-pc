@@ -5,17 +5,19 @@ import { Icon } from "../icons";
 import { Callout, RiskBadge } from "../ui";
 
 interface Props {
-  notes: { riskyItems: Item[]; needsAdmin: boolean; warnings: string[] };
+  notes: { riskyItems: Item[]; needsAdmin: boolean; warnings: string[]; shrink: { bytes: number; compactItems: Item[] } };
   total: number;
   count: number;
   dryRun: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  /** Adds items (the virtual disk shrink) to the selection. */
+  onAdd: (ids: string[]) => void;
 }
 
 const MAX_LISTED = 15;
 
-export default function ConfirmDialog({ notes, total, count, dryRun, onCancel, onConfirm }: Props) {
+export default function ConfirmDialog({ notes, total, count, dryRun, onCancel, onConfirm, onAdd }: Props) {
   const shown = notes.riskyItems.slice(0, MAX_LISTED);
 
   useEffect(() => {
@@ -56,6 +58,20 @@ export default function ConfirmDialog({ notes, total, count, dryRun, onCancel, o
           </>
         )}
         <div className="modal-notes">
+          {notes.shrink.bytes > 0 && (
+            <Callout tone="info" icon="drive">
+              <strong>{formatBytes(notes.shrink.bytes)}</strong> of this is inside WSL or Docker virtual disks. Windows only gets that
+              space back after the disks are shrunk.
+              {notes.shrink.compactItems.length > 0 && (
+                <div className="callout-actions">
+                  <button className="btn sm" onClick={() => onAdd(notes.shrink.compactItems.map((i) => i.id))}>
+                    Also shrink {notes.shrink.compactItems.length === 1 ? "the virtual disk" : `${notes.shrink.compactItems.length} virtual disks`}
+                  </button>
+                  <span className="small">Needs admin permission and shuts down WSL and Docker for a few minutes.</span>
+                </div>
+              )}
+            </Callout>
+          )}
           {notes.warnings.map((w) => (
             <Callout key={w}>{w}</Callout>
           ))}
