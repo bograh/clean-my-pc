@@ -20,6 +20,18 @@ pub fn is_link_or_reparse(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// Human-friendly path text: strips the Windows verbatim prefix (`\\?\`, `\\?\UNC\` -> `\\`).
+pub fn display_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
@@ -141,6 +153,14 @@ fn remove_inner(path: &Path, dry_run: bool, stats: &mut RemoveStats) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_path_strips_verbatim_prefixes() {
+        assert_eq!(display_path(Path::new(r"\\?\C:\Users\me\proj")), r"C:\Users\me\proj");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\srv\share\proj")), r"\\srv\share\proj");
+        assert_eq!(display_path(Path::new(r"C:\plain")), r"C:\plain");
+        assert_eq!(display_path(Path::new("/home/me")), "/home/me");
+    }
+
     use super::*;
     #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
     use filetime::{set_file_mtime, FileTime};

@@ -1,5 +1,5 @@
 use crate::cleaner::{Cleaner, Ctx};
-use crate::fsutil::{dir_size, mtime_ms, now_ms};
+use crate::fsutil::{dir_size, display_path, mtime_ms, now_ms};
 use crate::model::{Availability, Category, CleanReport, Item, Risk};
 use crate::safety::starts_with_ci;
 use rayon::prelude::*;
@@ -155,7 +155,7 @@ impl Cleaner for StaleProjectsCleaner {
             .into_par_iter()
             .map(|c| {
                 let name = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let project = c.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                let project = c.path.parent().map(display_path).unwrap_or_default();
                 Item::new(self.id(), &c.path.to_string_lossy(), format!("{name} in {project}"), dir_size(&c.path), Risk::Review)
                     .with_path(&c.path)
                     .with_modified(c.activity)
