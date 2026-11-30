@@ -23,6 +23,50 @@ fn canon(p: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(p).ok()
 }
 
+/// Case-insensitive on Windows, exact elsewhere.
+fn names_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+fn starts_with_ci(a: &Path, b: &Path) -> bool {
+    if !cfg!(windows) {
+        return a.starts_with(b);
+    }
+    let mut ac = a.components();
+    b.components().all(|bc| ac.next().is_some_and(|x| names_eq(x.as_os_str(), bc.as_os_str())))
+}
+
+fn eq_ci(a: &Path, b: &Path) -> bool {
+    starts_with_ci(a, b) && starts_with_ci(b, a)
+}
+
+/// The real on-disk name of `path`'s final component inside `canon_parent`.
+/// Links are never followed: they must match a directory entry by name.
+fn on_disk_name(canon_parent: &Path, path: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let is_link = path.symlink_metadata().ok()?.file_type().is_symlink();
+    if let Ok(entries) = std::fs::read_dir(canon_parent) {
+        for entry in entries.flatten() {
+            let n = entry.file_name();
+            if names_eq(&n, name) {
+                return Some(n);
+            }
+        }
+    }
+    if is_link {
+        return None;
+    }
+    // 8.3 short names, trailing dots/spaces: let the OS resolve it.
+    let full = canon(path)?;
+    if !eq_ci(full.parent()?, canon_parent) {
+        return None;
+    }
+    full.file_name().map(|n| n.to_os_string())
+}
+
 impl Safety {
     pub fn new(env: &Env, excluded: &[PathBuf]) -> Self {
         let mut raw: Vec<PathBuf> = vec![
@@ -48,17 +92,17 @@ impl Safety {
         // file_name() is None for "..", "/" and "C:\" — rejects traversal tails and roots.
         let name = path.file_name().ok_or_else(|| SafetyError::Unresolvable(shown()))?;
         let parent = path.parent().and_then(canon).ok_or_else(|| SafetyError::Unresolvable(shown()))?;
-        path.symlink_metadata().map_err(|_| SafetyError::Unresolvable(shown()))?;
-        let resolved = parent.join(name);
+        let real_name = on_disk_name(&parent, path, name).ok_or_else(|| SafetyError::Unresolvable(shown()))?;
+        let resolved = parent.join(real_name);
 
         let root = canon(allowed_root).ok_or_else(|| SafetyError::Unresolvable(allowed_root.display().to_string()))?;
-        if resolved == root || !resolved.starts_with(&root) {
+        if eq_ci(&resolved, &root) || !starts_with_ci(&resolved, &root) {
             return Err(SafetyError::OutsideRoot { path: shown(), root: root.display().to_string() });
         }
-        if resolved.parent().is_none() || self.protected.iter().any(|p| p.starts_with(&resolved)) {
+        if self.protected.iter().any(|p| starts_with_ci(p, &resolved)) {
             return Err(SafetyError::Protected(shown()));
         }
-        if self.excluded.iter().any(|e| resolved.starts_with(e)) {
+        if self.excluded.iter().any(|e| starts_with_ci(&resolved, e) || starts_with_ci(e, &resolved)) {
             return Err(SafetyError::Excluded(shown()));
         }
         Ok(resolved)
@@ -113,9 +157,10 @@ mod tests {
     #[test]
     fn rejects_dotdot_escape() {
         let f = fixture();
-        let sneaky = f.env.temp.join("..").join("..");
+        let elsewhere = f.env.temp.join("..").join("..").join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
         let s = Safety::new(&f.env, &[]);
-        assert!(s.check(&sneaky, &f.env.temp).is_err());
+        assert!(matches!(s.check(&elsewhere, &f.env.temp), Err(SafetyError::OutsideRoot { .. })));
     }
 
     #[test]
@@ -143,6 +188,66 @@ mod tests {
         let f = fixture();
         let s = Safety::new(&f.env, &[]);
         assert!(matches!(s.check(&f.env.temp.join("nope"), &f.env.temp), Err(SafetyError::Unresolvable(_))));
+    }
+
+    #[test]
+    fn rejects_ancestor_of_excluded() {
+        let f = fixture();
+        let data = f.env.temp.join("proj").join("data");
+        fs::create_dir_all(&data).unwrap();
+        let s = Safety::new(&f.env, &[data]);
+        assert!(matches!(s.check(&f.env.temp.join("proj"), &f.env.temp), Err(SafetyError::Excluded(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_case_variant_of_excluded() {
+        let f = fixture();
+        let keep = f.env.temp.join("KeepMe");
+        fs::create_dir_all(&keep).unwrap();
+        let s = Safety::new(&f.env, &[keep]);
+        assert!(matches!(s.check(&f.env.temp.join("keepme"), &f.env.temp), Err(SafetyError::Excluded(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_case_variant_of_protected() {
+        let f = fixture();
+        let s = Safety::new(&f.env, &[]);
+        let appdata = f.env.user_profile.join("appdata");
+        assert!(matches!(s.check(&appdata, &f.env.user_profile), Err(SafetyError::Protected(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_trailing_dot_variant_of_excluded() {
+        let f = fixture();
+        let keep = f.env.temp.join("KeepMe");
+        fs::create_dir_all(&keep).unwrap();
+        let s = Safety::new(&f.env, &[keep]);
+        assert!(s.check(&f.env.temp.join("KeepMe."), &f.env.temp).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_judged_by_location_and_target_survives() {
+        let f = fixture();
+        let target = f.root.join("junction-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("precious.txt"), "x").unwrap();
+        let link = f.env.temp.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink failed: {:?}", status);
+        let s = Safety::new(&f.env, &[]);
+        assert_eq!(s.check(&link, &f.env.temp).unwrap(), link);
+        safe_remove(&s, &link, &f.env.temp, false).unwrap();
+        assert!(!link.exists());
+        assert!(target.join("precious.txt").exists());
     }
 
     #[cfg(unix)]
