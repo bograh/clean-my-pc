@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run helper && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -17,6 +17,7 @@
   },
   "bundle": {
     "active": true,
+    "externalBin": ["binaries/cleanpc-helper"],
     "targets": ["nsis"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
     "windows": {

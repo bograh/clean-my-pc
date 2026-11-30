@@ -331,6 +331,7 @@ dependencies = [
 name = "clean-my-pc"
 version = "0.1.0"
 dependencies = [
+ "cleaner-core",
  "serde",
  "serde_json",
  "tauri",

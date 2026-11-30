@@ -8,4 +8,5 @@ pub mod fsutil;
 pub mod model;
 pub mod safety;
 pub mod settings;
+pub mod system;
 pub mod testing;
