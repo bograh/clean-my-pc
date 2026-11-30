@@ -114,6 +114,7 @@ pub fn clean_selected(
     let mut reports: Vec<CleanReport> = Vec::new();
     let mut elevated: Vec<ActionRequest> = Vec::new();
     let mut elevated_last: Vec<ActionRequest> = Vec::new();
+    let mut admin_items: HashMap<String, usize> = HashMap::new();
 
     for cleaner in ordered {
         let Some(items) = by_cleaner.get(cleaner.id()) else { continue };
@@ -130,10 +131,45 @@ pub fn clean_selected(
             reports.push(report);
         }
         if !admin.is_empty() {
-            let target = if cleaner.run_last() { &mut elevated_last } else { &mut elevated };
-            for action in cleaner.elevated_actions(ctx, &admin) {
-                target.push(ActionRequest { cleaner_id: cleaner.id().to_string(), action });
+            let actions = catch_unwind(AssertUnwindSafe(|| cleaner.elevated_actions(ctx, &admin)));
+            let problem = match &actions {
+                Ok(a) if a.is_empty() => Some("No elevated action available for the selected admin items"),
+                Err(_) => Some("Cleaner crashed while preparing elevated actions"),
+                Ok(_) => None,
+            };
+            if let Some(msg) = problem {
+                let report = merge(&mut reports, cleaner.id());
+                report.skipped += admin.len();
+                report.errors.push(msg.to_string());
+                on_event(CleanEvent::Finished { report: report.clone() });
+            } else if let Ok(actions) = actions {
+                admin_items.insert(cleaner.id().to_string(), admin.len());
+                let target = if cleaner.run_last() { &mut elevated_last } else { &mut elevated };
+                for action in actions {
+                    target.push(ActionRequest { cleaner_id: cleaner.id().to_string(), action });
+                }
             }
+        }
+    }
+
+    // Selected items whose cleaner is not registered can never be executed: report, don't drop.
+    let mut unknown: Vec<&str> = Vec::new();
+    for item in selected {
+        let id = item.cleaner_id.as_str();
+        if !cleaners.iter().any(|c| c.id() == id) {
+            if !unknown.contains(&id) {
+                unknown.push(id);
+            }
+            let report = merge(&mut reports, id);
+            report.skipped += 1;
+            if report.errors.is_empty() {
+                report.errors.push("Unknown cleaner; selected items were not cleaned".into());
+            }
+        }
+    }
+    for id in unknown {
+        if let Some(r) = reports.iter().find(|r| r.cleaner_id == id) {
+            on_event(CleanEvent::Finished { report: r.clone() });
         }
     }
 
@@ -144,16 +180,52 @@ pub fn clean_selected(
             ctx.note(format!("elevated request for {}: {:?}", r.cleaner_id, r.action));
         }
         let file = ActionFile { dry_run: ctx.dry_run, requests: elevated.clone() };
-        match elevator.run(&file) {
+        let outcome = match catch_unwind(AssertUnwindSafe(|| elevator.run(&file))) {
+            Ok(r) => r,
+            Err(_) => Err("Elevated helper crashed unexpectedly".to_string()),
+        };
+        match outcome {
             Ok(results) => {
-                for res in results {
-                    let report = merge(&mut reports, &res.cleaner_id);
-                    report.bytes_freed += res.bytes_freed;
-                    report.skipped += res.skipped;
-                    if res.errors.is_empty() {
-                        report.items_cleaned += 1;
+                // Reconcile per cleaner: requests are authoritative. Each request needs a result;
+                // surplus results and results for cleaners we never asked about are ignored.
+                // Outcome rule: a request with no result counts as 1 skipped plus an error. If every
+                // request of a cleaner has a clean result (no errors, skipped == 0), all of that
+                // cleaner's admin items count as cleaned; otherwise the failures are only counted
+                // as skipped per action (items cannot be attributed to individual actions).
+                let mut requested: Vec<&str> = Vec::new();
+                for req in &elevated {
+                    if !requested.contains(&req.cleaner_id.as_str()) {
+                        requested.push(req.cleaner_id.as_str());
                     }
-                    report.errors.extend(res.errors);
+                }
+                for id in requested {
+                    let want = elevated.iter().filter(|r| r.cleaner_id == id).count();
+                    let mine: Vec<&ActionResult> = results.iter().filter(|r| r.cleaner_id == id).collect();
+                    if mine.len() > want {
+                        ctx.note(format!("elevated helper returned {} extra result(s) for {id}; ignored", mine.len() - want));
+                    }
+                    let report = merge(&mut reports, id);
+                    let mut all_clean = mine.len() >= want;
+                    for res in mine.iter().take(want) {
+                        report.bytes_freed += res.bytes_freed;
+                        report.skipped += res.skipped;
+                        report.errors.extend(res.errors.iter().cloned());
+                        if !res.errors.is_empty() || res.skipped > 0 {
+                            all_clean = false;
+                        }
+                    }
+                    if mine.len() < want {
+                        report.skipped += want - mine.len();
+                        report.errors.push("elevated helper returned no result for this action".into());
+                    }
+                    if all_clean {
+                        report.items_cleaned += admin_items.get(id).copied().unwrap_or(0);
+                    }
+                }
+                for res in &results {
+                    if !elevated.iter().any(|r| r.cleaner_id == res.cleaner_id) {
+                        ctx.note(format!("error: elevated helper returned a result for unrequested cleaner {}; ignored", res.cleaner_id));
+                    }
                 }
             }
             Err(e) => {
@@ -214,7 +286,7 @@ mod tests {
     use crate::settings::Settings;
     use crate::testing::{ctx, ctx_with, FakeRunner};
     use std::collections::HashSet;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct FakeCleaner {
         id: &'static str,
@@ -223,13 +295,14 @@ mod tests {
         panic_scan: bool,
         panic_clean: bool,
         last: bool,
-        cleaned: Mutex<Vec<String>>,
+        cleaned: Arc<Mutex<Vec<String>>>,
+        no_actions: bool,
     }
 
     impl FakeCleaner {
         fn new(id: &'static str, n: usize) -> Self {
             let items = (0..n).map(|i| Item::new(id, &i.to_string(), format!("{id} {i}"), 10, Risk::Safe)).collect();
-            FakeCleaner { id, items, available: true, panic_scan: false, panic_clean: false, last: false, cleaned: Mutex::new(vec![]) }
+            FakeCleaner { id, items, available: true, panic_scan: false, panic_clean: false, last: false, cleaned: Arc::default(), no_actions: false }
         }
         fn admin(mut self) -> Self {
             self.items = self.items.into_iter().map(Item::admin).collect();
@@ -264,6 +337,9 @@ mod tests {
             CleanReport { cleaner_id: self.id.into(), bytes_freed: items.iter().map(|i| i.size_bytes).sum(), items_cleaned: items.len(), ..Default::default() }
         }
         fn elevated_actions(&self, _ctx: &Ctx, items: &[Item]) -> Vec<ElevatedAction> {
+            if self.no_actions {
+                return vec![];
+            }
             items.iter().map(|_| if self.last { ElevatedAction::CompactVhd { path: "x.vhdx".into() } } else { ElevatedAction::CleanCrashDumps }).collect()
         }
         fn run_last(&self) -> bool {
@@ -274,18 +350,33 @@ mod tests {
     struct FakeElevator {
         result: Result<(), String>,
         seen: Mutex<Vec<ActionFile>>,
+        /// Return at most this many results.
+        limit: Option<usize>,
+        extra_result_for: Option<String>,
+        panics: bool,
     }
 
     impl Elevator for FakeElevator {
         fn run(&self, file: &ActionFile) -> Result<Vec<ActionResult>, String> {
             self.seen.lock().unwrap().push(file.clone());
+            if self.panics {
+                panic!("elevator boom");
+            }
             self.result.clone()?;
-            Ok(file.requests.iter().map(|r| ActionResult { cleaner_id: r.cleaner_id.clone(), bytes_freed: 100, ..Default::default() }).collect())
+            let mut out: Vec<ActionResult> =
+                file.requests.iter().map(|r| ActionResult { cleaner_id: r.cleaner_id.clone(), bytes_freed: 100, ..Default::default() }).collect();
+            if let Some(n) = self.limit {
+                out.truncate(n);
+            }
+            if let Some(id) = &self.extra_result_for {
+                out.push(ActionResult { cleaner_id: id.clone(), bytes_freed: 5, ..Default::default() });
+            }
+            Ok(out)
         }
     }
 
     fn elevator(ok: bool) -> FakeElevator {
-        FakeElevator { result: if ok { Ok(()) } else { Err("declined".into()) }, seen: Mutex::new(vec![]) }
+        FakeElevator { result: if ok { Ok(()) } else { Err("declined".into()) }, seen: Mutex::new(vec![]), limit: None, extra_result_for: None, panics: false }
     }
 
     fn test_ctx() -> Ctx {
@@ -336,7 +427,9 @@ mod tests {
     fn clean_passes_only_selected_items_and_isolates_panics() {
         let mut crashing = FakeCleaner::new("b", 1);
         crashing.panic_clean = true;
-        let cleaners = boxed(vec![FakeCleaner::new("a", 3), crashing]);
+        let a = FakeCleaner::new("a", 3);
+        let a_cleaned = a.cleaned.clone();
+        let cleaners = boxed(vec![a, crashing]);
         let c = test_ctx();
         let scans = scan_all(&cleaners, &c, &AtomicBool::new(false), &|_| {});
         let selected = vec![scans[0].items[0].clone(), scans[0].items[2].clone(), scans[1].items[0].clone()];
@@ -345,6 +438,7 @@ mod tests {
         assert_eq!(summary.reports[0].items_cleaned, 2);
         assert_eq!(summary.reports[1].errors.len(), 1);
         assert_eq!(summary.total_freed, 20);
+        assert_eq!(*a_cleaned.lock().unwrap(), vec!["a:0".to_string(), "a:2".to_string()]);
     }
 
     #[test]
@@ -373,6 +467,97 @@ mod tests {
         assert_eq!(summary.reports.len(), 1);
         assert_eq!(summary.reports[0].skipped, 2);
         assert!(summary.reports[0].errors[0].contains("declined"));
+    }
+
+    fn admin_setup(n: usize) -> (Vec<Box<dyn Cleaner>>, Vec<Item>) {
+        let cleaners = boxed(vec![FakeCleaner::new("dumps", n).admin()]);
+        let items = scan_all(&cleaners, &test_ctx(), &AtomicBool::new(false), &|_| {})[0].items.clone();
+        (cleaners, items)
+    }
+
+    #[test]
+    fn successful_elevation_counts_items_cleaned() {
+        let (cleaners, items) = admin_setup(2);
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &elevator(true), None, &|_| {});
+        assert_eq!(summary.reports[0].items_cleaned, 2);
+        assert_eq!(summary.reports[0].skipped, 0);
+        assert!(summary.reports[0].errors.is_empty());
+    }
+
+    #[test]
+    fn empty_elevator_results_are_skipped_not_success() {
+        let (cleaners, items) = admin_setup(2);
+        let mut el = elevator(true);
+        el.limit = Some(0);
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, None, &|_| {});
+        let r = &summary.reports[0];
+        assert_eq!(r.items_cleaned, 0);
+        assert_eq!(r.skipped, 2);
+        assert!(r.errors.iter().any(|e| e.contains("returned no result")));
+    }
+
+    #[test]
+    fn fewer_results_than_requests_flags_the_missing_ones() {
+        let (cleaners, items) = admin_setup(3);
+        let mut el = elevator(true);
+        el.limit = Some(1);
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, None, &|_| {});
+        let r = &summary.reports[0];
+        assert_eq!(r.items_cleaned, 0);
+        assert_eq!(r.skipped, 2);
+        assert_eq!(r.bytes_freed, 100);
+        assert!(r.errors.iter().any(|e| e.contains("returned no result")));
+    }
+
+    #[test]
+    fn results_for_unrequested_cleaners_are_ignored_with_a_note() {
+        let (cleaners, items) = admin_setup(1);
+        let mut el = elevator(true);
+        el.extra_result_for = Some("ghost".into());
+        let d = tempfile::tempdir().unwrap();
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, Some(d.path()), &|_| {});
+        assert_eq!(summary.reports.len(), 1);
+        assert_eq!(summary.total_freed, 100);
+        let log = std::fs::read_to_string(summary.log_path.unwrap()).unwrap();
+        assert!(log.contains("unrequested cleaner ghost"));
+    }
+
+    #[test]
+    fn admin_items_without_actions_are_skipped_with_error() {
+        let mut c = FakeCleaner::new("dumps", 2).admin();
+        c.no_actions = true;
+        let cleaners = boxed(vec![c]);
+        let items = scan_all(&cleaners, &test_ctx(), &AtomicBool::new(false), &|_| {})[0].items.clone();
+        let el = elevator(true);
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, None, &|_| {});
+        assert!(el.seen.lock().unwrap().is_empty());
+        assert_eq!(summary.reports[0].skipped, 2);
+        assert_eq!(summary.reports[0].items_cleaned, 0);
+        assert!(!summary.reports[0].errors.is_empty());
+    }
+
+    #[test]
+    fn items_for_unknown_cleaners_are_skipped_with_error() {
+        let cleaners = boxed(vec![FakeCleaner::new("a", 1)]);
+        let stray = Item::new("gone", "1", "gone 1", 10, Risk::Safe);
+        let summary = clean_selected(&cleaners, &test_ctx(), &[stray], &elevator(true), None, &|_| {});
+        assert_eq!(summary.reports.len(), 1);
+        assert_eq!(summary.reports[0].cleaner_id, "gone");
+        assert_eq!(summary.reports[0].skipped, 1);
+        assert!(!summary.reports[0].errors.is_empty());
+    }
+
+    #[test]
+    fn elevator_panic_becomes_per_cleaner_errors_and_log_is_still_written() {
+        let d = tempfile::tempdir().unwrap();
+        let (cleaners, items) = admin_setup(2);
+        let mut el = elevator(true);
+        el.panics = true;
+        let summary = clean_selected(&cleaners, &test_ctx(), &items, &el, Some(d.path()), &|_| {});
+        assert_eq!(summary.reports[0].skipped, 2);
+        assert_eq!(summary.reports[0].items_cleaned, 0);
+        assert!(!summary.reports[0].errors.is_empty());
+        assert!(summary.log_path.is_some());
     }
 
     #[test]

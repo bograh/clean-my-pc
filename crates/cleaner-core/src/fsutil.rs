@@ -153,6 +153,11 @@ fn remove_inner(path: &Path, dry_run: bool, stats: &mut RemoveStats) {
 
 #[cfg(test)]
 mod tests {
+
+    use super::*;
+    #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
+    use filetime::{set_file_mtime, FileTime};
+
     #[test]
     fn display_path_strips_verbatim_prefixes() {
         assert_eq!(display_path(Path::new(r"\\?\C:\Users\me\proj")), r"C:\Users\me\proj");
@@ -160,10 +165,6 @@ mod tests {
         assert_eq!(display_path(Path::new(r"C:\plain")), r"C:\plain");
         assert_eq!(display_path(Path::new("/home/me")), "/home/me");
     }
-
-    use super::*;
-    #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
-    use filetime::{set_file_mtime, FileTime};
 
     fn write(p: &Path, bytes: usize) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
