@@ -15,6 +15,7 @@ which = "8.0.6"
 wait-timeout = "0.2.1"
 tempfile = "3.27.0"
 filetime = "0.2.30"
+windows-sys = "0.61.2"
 
 [profile.release]
 lto = true

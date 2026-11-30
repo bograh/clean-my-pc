@@ -349,6 +349,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wait-timeout",
  "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -358,6 +359,7 @@ dependencies = [
  "cleaner-core",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

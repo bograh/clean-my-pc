@@ -32,6 +32,8 @@ pub enum CommandError {
 pub trait CommandRunner: Send + Sync {
     fn exists(&self, program: &str) -> bool;
     fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput, CommandError>;
+    /// Like `run`, but writes `input` to the child's stdin and then closes it.
+    fn run_with_input(&self, program: &str, args: &[&str], input: &str, timeout: Duration) -> Result<CommandOutput, CommandError>;
     /// Runs a PowerShell script via -EncodedCommand (no command-line quoting issues).
     fn run_powershell(&self, script: &str, timeout: Duration) -> Result<CommandOutput, CommandError> {
         let script = format!(
@@ -59,55 +61,82 @@ pub fn base64_utf16le(script: &str) -> String {
 
 pub struct RealRunner;
 
+/// Absolute programs are used as given (never searched via PATH/PATHEXT) and must exist as a file.
+fn resolve(program: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(program);
+    if p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    which::which(program).ok()
+}
+
 impl CommandRunner for RealRunner {
     fn exists(&self, program: &str) -> bool {
-        which::which(program).is_ok()
+        resolve(program).is_some()
     }
 
     fn run(&self, program: &str, args: &[&str], timeout: Duration) -> Result<CommandOutput, CommandError> {
-        let exe = which::which(program).map_err(|_| CommandError::NotFound(program.to_string()))?;
-        let mut cmd = Command::new(exe);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let io_err = |e: std::io::Error| CommandError::Io(program.to_string(), e.to_string());
-        let deadline = Instant::now() + timeout;
-        let mut child = cmd.spawn().map_err(io_err)?;
-        let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
-        spawn_reader(child.stdout.take().expect("piped stdout"), false, tx.clone());
-        spawn_reader(child.stderr.take().expect("piped stderr"), true, tx);
-        let status = match child.wait_timeout(timeout) {
-            Ok(Some(status)) => status,
-            Ok(None) => {
-                kill_tree(&mut child);
-                return Err(CommandError::Timeout(program.to_string(), timeout));
-            }
-            Err(e) => {
-                kill_tree(&mut child);
-                return Err(io_err(e));
-            }
-        };
-        // Bounded collection: a grandchild may keep the pipes open after the child exits.
-        let collect_deadline = deadline.min(Instant::now()) + COLLECT_GRACE;
-        let (mut stdout, mut stderr) = (None, None);
-        while stdout.is_none() || stderr.is_none() {
-            let remaining = collect_deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok((true, v)) => stderr = Some(v),
-                Ok((false, v)) => stdout = Some(v),
-                Err(_) => return Err(CommandError::Timeout(program.to_string(), timeout)),
-            }
-        }
-        Ok(CommandOutput {
-            code: status.code().unwrap_or(-1),
-            stdout: decode_output(&stdout.unwrap_or_default()),
-            stderr: decode_output(&stderr.unwrap_or_default()),
-        })
+        run_real(program, args, None, timeout)
     }
+
+    fn run_with_input(&self, program: &str, args: &[&str], input: &str, timeout: Duration) -> Result<CommandOutput, CommandError> {
+        run_real(program, args, Some(input), timeout)
+    }
+}
+
+fn run_real(program: &str, args: &[&str], input: Option<&str>, timeout: Duration) -> Result<CommandOutput, CommandError> {
+    let exe = resolve(program).ok_or_else(|| CommandError::NotFound(program.to_string()))?;
+    let mut cmd = Command::new(exe);
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    cmd.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let io_err = |e: std::io::Error| CommandError::Io(program.to_string(), e.to_string());
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd.spawn().map_err(io_err)?;
+    if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
+        // Written on a thread so a child that never reads cannot block us past the timeout;
+        // dropping the pipe at the end closes stdin.
+        let bytes = text.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        });
+    }
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    spawn_reader(child.stdout.take().expect("piped stdout"), false, tx.clone());
+    spawn_reader(child.stderr.take().expect("piped stderr"), true, tx);
+    let status = match child.wait_timeout(timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            kill_tree(&mut child);
+            return Err(CommandError::Timeout(program.to_string(), timeout));
+        }
+        Err(e) => {
+            kill_tree(&mut child);
+            return Err(io_err(e));
+        }
+    };
+    // Bounded collection: a grandchild may keep the pipes open after the child exits.
+    let collect_deadline = deadline.min(Instant::now()) + COLLECT_GRACE;
+    let (mut stdout, mut stderr) = (None, None);
+    while stdout.is_none() || stderr.is_none() {
+        let remaining = collect_deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok((true, v)) => stderr = Some(v),
+            Ok((false, v)) => stdout = Some(v),
+            Err(_) => return Err(CommandError::Timeout(program.to_string(), timeout)),
+        }
+    }
+    Ok(CommandOutput {
+        code: status.code().unwrap_or(-1),
+        stdout: decode_output(&stdout.unwrap_or_default()),
+        stderr: decode_output(&stderr.unwrap_or_default()),
+    })
 }
 
 const COLLECT_GRACE: Duration = Duration::from_secs(2);
@@ -196,6 +225,24 @@ mod tests {
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn real_runner_feeds_stdin_and_closes_it() {
+        let r = RealRunner.run_with_input("cat", &[], "select x\nexit\n", DEFAULT_TIMEOUT).unwrap();
+        assert_eq!(r.stdout, "select x\nexit\n");
+        assert!(r.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_program_is_used_directly() {
+        assert!(RealRunner.exists("/bin/sh"));
+        assert_eq!(RealRunner.run("/bin/sh", &["-c", "echo abs"], DEFAULT_TIMEOUT).unwrap().stdout.trim(), "abs");
+        // A bare file name next to it must not be resolved via PATH lookups for absolute input.
+        assert!(!RealRunner.exists("/definitely/not/here/sh"));
+        assert!(matches!(RealRunner.run("/definitely/not/here/sh", &[], DEFAULT_TIMEOUT), Err(CommandError::NotFound(_))));
+    }
+
     #[test]
     fn real_runner_reports_missing_program() {
         let r = RealRunner.run("definitely-not-a-real-program-xyz", &[], DEFAULT_TIMEOUT);
@@ -226,6 +273,18 @@ mod tests {
     fn windows_cmd_echo() {
         let r = RealRunner.run("cmd", &["/C", "echo hi"], DEFAULT_TIMEOUT).unwrap();
         assert!(r.stdout.contains("hi"), "{r:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absolute_program_with_stdin() {
+        let sort = crate::env::Env::from_system().unwrap().system32.join("sort.exe");
+        let sort = sort.to_str().unwrap();
+        assert!(RealRunner.exists(sort));
+        let r = RealRunner.run_with_input(sort, &[], "b\r\na\r\n", DEFAULT_TIMEOUT).unwrap();
+        assert_eq!(r.stdout.split_whitespace().collect::<Vec<_>>(), vec!["a", "b"], "{r:?}");
+        // Extension-less absolute paths are not completed via PATHEXT.
+        assert!(!RealRunner.exists(&sort[..sort.len() - 4]));
     }
 
     #[cfg(windows)]

@@ -230,9 +230,13 @@ impl Cleaner for WslCompactCleaner {
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
         let mut disks: Vec<(String, PathBuf)> = list_distros(ctx)?.into_iter().map(|d| (d.name.clone(), d.vhd_path())).collect();
         disks.push(("Docker Desktop data".to_string(), docker_data_vhd(&ctx.env)));
-        // Several distros can share one BasePath/disk; list each file once (Windows paths are case-insensitive).
+        // Several distros can share one BasePath/disk; list each file once. Compare resolved paths
+        // (falling back to the spelling), case-insensitively as Windows paths are.
         let mut seen = std::collections::HashSet::new();
-        disks.retain(|(_, path)| seen.insert(path.to_string_lossy().to_lowercase()));
+        disks.retain(|(_, path)| {
+            let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            seen.insert(key.to_string_lossy().to_lowercase())
+        });
         Ok(disks
             .into_iter()
             .filter_map(|(name, path)| {
@@ -379,6 +383,22 @@ mod tests {
         let entry = |name: &str, base: String| format!(r#"{{"DistributionName":"{name}","BasePath":{base},"VhdFileName":"ext4.vhdx"}}"#);
         let base = serde_json::to_string(&distro_dir.display().to_string()).unwrap();
         let lxss = format!("[{},{}]", entry("Ubuntu", base.clone()), entry("Ubuntu-copy", base));
+        let r = FakeRunner::new().installed(&["wsl", "powershell"]).on("Lxss", 0, &lxss);
+        let items = WslCompactCleaner.scan(&ctx(env, r)).unwrap();
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn compact_dedupes_equivalent_spellings_of_one_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let env = materialize(&std::fs::canonicalize(d.path()).unwrap());
+        let distro_dir = env.local_app_data.join("Packages/Ubuntu/LocalState");
+        write_file(&distro_dir.join("ext4.vhdx"), 2048);
+        let entry = |name: &str, base: &Path| {
+            format!(r#"{{"DistributionName":"{name}","BasePath":{},"VhdFileName":"ext4.vhdx"}}"#, serde_json::to_string(&base.display().to_string()).unwrap())
+        };
+        let alias = distro_dir.join("..").join("LocalState");
+        let lxss = format!("[{},{}]", entry("Ubuntu", &distro_dir), entry("Ubuntu-alias", &alias));
         let r = FakeRunner::new().installed(&["wsl", "powershell"]).on("Lxss", 0, &lxss);
         let items = WslCompactCleaner.scan(&ctx(env, r)).unwrap();
         assert_eq!(items.len(), 1);

@@ -1,6 +1,6 @@
 use crate::command::CommandRunner;
 use crate::env::Env;
-use crate::fsutil::{dir_size, entries_older_than, now_ms};
+use crate::fsutil::{dir_size, entries_older_than, is_link_or_reparse};
 use crate::safety::Safety;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -61,28 +61,63 @@ fn allowed_vhd_name(path: &Path) -> bool {
 }
 
 /// The path comes from a user-writable registry value, so it is validated strictly before the helper touches it.
-pub fn validate_vhd(path: &Path) -> Result<(), String> {
+/// Checks the fully resolved path: allowed file name, located under `<profiles_root>\<user>\AppData\Local\`
+/// (case-insensitive), and free of characters that could break out of the quoted diskpart script.
+pub fn check_canonical_vhd(real: &Path, profiles_root: &Path) -> Result<(), String> {
+    let shown = real.display();
+    if !allowed_vhd_name(real) {
+        return Err(format!("refusing to compact {shown}: resolves to a different file"));
+    }
+    if real.to_string_lossy().contains(['"', '\r', '\n']) {
+        return Err(format!("refusing to compact {shown}: unexpected characters in path"));
+    }
+    let root = fs::canonicalize(profiles_root).map_err(|e| format!("cannot resolve profiles folder: {e}"))?;
+    let lower = |c: std::path::Component| c.as_os_str().to_string_lossy().to_lowercase();
+    let root_parts: Vec<String> = root.components().map(lower).collect();
+    let parts: Vec<String> = real.components().map(lower).collect();
+    let n = root_parts.len();
+    // root + <user> + AppData + Local + at least the file itself
+    let inside = parts.len() > n + 3 && parts[..n] == root_parts[..] && parts[n + 1] == "appdata" && parts[n + 2] == "local";
+    if !inside {
+        return Err(format!("refusing to compact {shown}: not inside a user's AppData\\Local folder"));
+    }
+    Ok(())
+}
+
+/// The path comes from a user-writable registry value, so it is validated strictly before the helper touches it.
+/// Returns the resolved path (without a `\\?\` prefix) that diskpart should use.
+pub fn validate_vhd(path: &Path, profiles_root: &Path) -> Result<PathBuf, String> {
     if !allowed_vhd_name(path) {
         return Err(format!("refusing to compact {}: not a WSL or Docker disk", path.display()));
     }
     if !path.is_absolute() {
         return Err(format!("refusing to compact {}: path is not absolute", path.display()));
     }
-    match path.symlink_metadata() {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(format!("refusing to compact {}: path is a link", path.display()));
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(m) if is_link_or_reparse(&m) => {
+                return Err(format!("refusing to compact {}: {} is a link", path.display(), ancestor.display()));
+            }
+            Ok(_) => {}
+            Err(_) if ancestor == path => return Err(format!("{} does not exist", path.display())),
+            Err(_) => {} // e.g. drive roots or verbatim prefixes that cannot be stat'ed on their own
         }
-        Ok(_) => {}
-        Err(_) => return Err(format!("{} does not exist", path.display())),
     }
     if !path.is_file() {
         return Err(format!("{} does not exist", path.display()));
     }
-    match fs::canonicalize(path) {
-        Ok(real) if allowed_vhd_name(&real) => {}
-        _ => return Err(format!("refusing to compact {}: resolves to a different file", path.display())),
+    let real = fs::canonicalize(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    check_canonical_vhd(&real, profiles_root)?;
+    Ok(strip_verbatim(&real))
+}
+
+/// `\\?\C:\x` -> `C:\x` (diskpart does not take verbatim paths). Other paths are returned unchanged.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
     }
-    Ok(())
 }
 
 pub fn diskpart_script(path: &Path) -> String {
@@ -115,11 +150,16 @@ fn remove_entry(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
 }
 
 fn remove_into(safety: &Safety, path: &Path, root: &Path, dry_run: bool, result: &mut ActionResult) {
-    if let Err(e) = safety.check(path, root) {
-        result.skipped += 1;
-        result.errors.push(e.to_string());
-        return;
-    }
+    // Act only on the resolved path Safety approved, never on the caller's spelling of it.
+    let path = match safety.check(path, root) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            result.skipped += 1;
+            result.errors.push(e.to_string());
+            return;
+        }
+    };
+    let path = path.as_path();
     let Ok(meta) = path.symlink_metadata() else {
         result.skipped += 1;
         result.errors.push(format!("could not read {}", path.display()));
@@ -139,6 +179,22 @@ fn remove_into(safety: &Safety, path: &Path, root: &Path, dry_run: bool, result:
     }
 }
 
+/// Upper bound for `min_age_hours` (10 years) so the age can never overflow and wrap to "everything".
+pub const MAX_AGE_HOURS: u64 = 24 * 365 * 10;
+
+/// Absolute path of a System32 tool, so PATH/PATHEXT (user-controllable) are never consulted.
+fn system_tool(env: &Env, exe: &str) -> String {
+    env.system32.join(exe).to_string_lossy().into_owned()
+}
+
+fn command_failure(what: &str, r: Result<crate::command::CommandOutput, crate::command::CommandError>) -> Option<String> {
+    match r {
+        Ok(o) if o.success() => None,
+        Ok(o) => Some(format!("{what} failed: {} {}", o.stdout.trim(), o.stderr.trim()).trim_end().to_string()),
+        Err(e) => Some(format!("{what} failed: {e}")),
+    }
+}
+
 pub fn execute(req: &ActionRequest, env: &Env, runner: &dyn CommandRunner, dry_run: bool) -> ActionResult {
     let safety = Safety::new(env, &[]);
     let mut result = ActionResult { cleaner_id: req.cleaner_id.clone(), ..Default::default() };
@@ -146,7 +202,8 @@ pub fn execute(req: &ActionRequest, env: &Env, runner: &dyn CommandRunner, dry_r
     match &req.action {
         ElevatedAction::CleanWindowsTemp { min_age_hours } => {
             let root = windows_temp(env);
-            for p in entries_older_than(&root, Duration::from_secs(min_age_hours * 3600)) {
+            let age = Duration::from_secs((*min_age_hours).min(MAX_AGE_HOURS) * 3600);
+            for p in entries_older_than(&root, age) {
                 remove_into(&safety, &p, &root, dry_run, &mut result);
             }
         }
@@ -159,54 +216,53 @@ pub fn execute(req: &ActionRequest, env: &Env, runner: &dyn CommandRunner, dry_r
         }
         ElevatedAction::CleanWindowsUpdateCache => {
             let root = wu_download(env);
-            if !dry_run {
-                let _ = runner.run("net", &["stop", "wuauserv"], service_timeout); // fails harmlessly if already stopped
+            let net = system_tool(env, "net.exe");
+            // Only stop (and later restart) the service if it is running now.
+            let was_running = !dry_run
+                && runner
+                    .run(&system_tool(env, "sc.exe"), &["query", "wuauserv"], service_timeout)
+                    .is_ok_and(|o| o.success() && o.stdout.contains("RUNNING"));
+            if was_running {
+                if let Some(e) = command_failure("stopping Windows Update", runner.run(&net, &["stop", "wuauserv"], service_timeout)) {
+                    result.errors.push(e);
+                }
             }
             for p in children(&root) {
                 remove_into(&safety, &p, &root, dry_run, &mut result);
             }
-            if !dry_run {
-                match runner.run("net", &["start", "wuauserv"], service_timeout) {
-                    Ok(o) if o.success() => {}
-                    Ok(o) => result.errors.push(format!("could not restart Windows Update: {}{}", o.stdout.trim(), o.stderr.trim())),
-                    Err(e) => result.errors.push(format!("could not restart Windows Update: {e}")),
+            if was_running {
+                if let Some(e) = command_failure("restarting Windows Update", runner.run(&net, &["start", "wuauserv"], service_timeout)) {
+                    result.errors.push(e);
                 }
             }
         }
         ElevatedAction::CompactVhd { path } => {
-            if let Err(e) = validate_vhd(path) {
+            let disk = match validate_vhd(path, &env.user_profiles) {
+                Ok(disk) => disk,
+                Err(e) => {
+                    result.skipped = 1;
+                    result.errors.push(e);
+                    return result;
+                }
+            };
+            if dry_run {
+                return result;
+            }
+            let before = fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
+            if let Some(e) = command_failure("wsl --shutdown", runner.run(&system_tool(env, "wsl.exe"), &["--shutdown"], service_timeout)) {
                 result.skipped = 1;
                 result.errors.push(e);
                 return result;
             }
-            if dry_run {
+            // Script goes over stdin: no temp file another process could swap.
+            let script = diskpart_script(&disk);
+            let diskpart = runner.run_with_input(&system_tool(env, "diskpart.exe"), &[], &script, Duration::from_secs(3600));
+            if let Some(e) = command_failure("diskpart", diskpart) {
+                result.skipped = 1;
+                result.errors.push(e);
                 return result;
             }
-            let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            match runner.run("wsl", &["--shutdown"], service_timeout) {
-                Ok(o) if o.success() => {}
-                Ok(o) => {
-                    result.errors.push(format!("wsl --shutdown failed: {}", o.stderr.trim()));
-                    return result;
-                }
-                Err(e) => {
-                    result.errors.push(e.to_string());
-                    return result;
-                }
-            }
-            let script = std::env::temp_dir().join(format!("clean-my-pc-diskpart-{}.txt", now_ms()));
-            if let Err(e) = std::fs::write(&script, diskpart_script(path)) {
-                result.errors.push(format!("could not write diskpart script: {e}"));
-                return result;
-            }
-            let script_arg = script.to_string_lossy().into_owned();
-            match runner.run("diskpart", &["/s", &script_arg], Duration::from_secs(3600)) {
-                Ok(o) if o.success() => {}
-                Ok(o) => result.errors.push(format!("diskpart failed: {}", o.stdout.trim())),
-                Err(e) => result.errors.push(e.to_string()),
-            }
-            let _ = std::fs::remove_file(&script);
-            let after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(before);
+            let after = fs::metadata(&disk).map(|m| m.len()).unwrap_or(before);
             result.bytes_freed = before.saturating_sub(after);
         }
     }
@@ -231,6 +287,7 @@ mod tests {
         assert!(r.is_err());
     }
 
+    use crate::fsutil::now_ms;
     use crate::testing::{materialize, write_file, FakeRunner};
     #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
     use filetime::{set_file_mtime, FileTime};
@@ -267,15 +324,45 @@ mod tests {
         assert!(wer_dirs(&env)[1].exists());
     }
 
+    fn sys(env: &Env, exe: &str) -> String {
+        env.system32.join(exe).display().to_string()
+    }
+
     #[test]
-    fn windows_update_stops_and_restarts_service() {
+    #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
+    fn huge_min_age_never_wraps_into_deleting_everything() {
+        let (_d, env) = setup();
+        let wt = windows_temp(&env);
+        write_file(&wt.join("old.log"), 40);
+        set_file_mtime(wt.join("old.log"), FileTime::from_unix_time(now_ms() / 1000 - 3 * 86400, 0)).unwrap();
+        for hours in [u64::MAX, u64::MAX / 3600 + 1, 1 << 60] {
+            let r = execute(&req(ElevatedAction::CleanWindowsTemp { min_age_hours: hours }), &env, &FakeRunner::new(), false);
+            assert_eq!(r.bytes_freed, 0, "min_age_hours={hours}");
+            assert!(wt.join("old.log").exists());
+        }
+    }
+
+    #[test]
+    fn windows_update_stops_and_restarts_running_service_by_absolute_path() {
         let (_d, env) = setup();
         write_file(&wu_download(&env).join("x/a.cab"), 60);
-        let runner = FakeRunner::new().installed(&["net"]);
+        let runner = FakeRunner::new().installed(&["net", "sc"]).on("query wuauserv", 0, "SERVICE_NAME: wuauserv\r\n        STATE              : 4  RUNNING\r\n");
         let r = execute(&req(ElevatedAction::CleanWindowsUpdateCache), &env, &runner, false);
         assert_eq!(r.bytes_freed, 60);
-        assert_eq!(runner.calls(), vec!["net stop wuauserv", "net start wuauserv"]);
+        let (sc, net) = (sys(&env, "sc.exe"), sys(&env, "net.exe"));
+        assert_eq!(runner.calls(), vec![format!("{sc} query wuauserv"), format!("{net} stop wuauserv"), format!("{net} start wuauserv")]);
         assert!(r.errors.is_empty());
+    }
+
+    #[test]
+    fn windows_update_leaves_stopped_service_stopped() {
+        let (_d, env) = setup();
+        write_file(&wu_download(&env).join("x/a.cab"), 60);
+        let runner = FakeRunner::new().installed(&["net", "sc"]).on("query wuauserv", 0, "SERVICE_NAME: wuauserv\r\n        STATE              : 1  STOPPED\r\n");
+        let r = execute(&req(ElevatedAction::CleanWindowsUpdateCache), &env, &runner, false);
+        assert_eq!(r.bytes_freed, 60);
+        assert_eq!(runner.calls(), vec![format!("{} query wuauserv", sys(&env, "sc.exe"))]);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
     }
 
     #[test]
@@ -283,30 +370,64 @@ mod tests {
         let (_d, env) = setup();
         let evil = env.user_profile.join("important.vhdx");
         write_file(&evil, 10);
+        let outside = env.user_profile.join("Documents/ext4.vhdx");
+        write_file(&outside, 10);
         let runner = FakeRunner::new().installed(&["wsl", "diskpart"]);
-        let r = execute(&req(ElevatedAction::CompactVhd { path: evil }), &env, &runner, false);
-        assert_eq!(r.errors.len(), 1);
+        for path in [evil, outside] {
+            let r = execute(&req(ElevatedAction::CompactVhd { path }), &env, &runner, false);
+            assert_eq!((r.errors.len(), r.skipped), (1, 1));
+        }
         assert!(runner.calls().is_empty());
     }
 
-    #[test]
-    fn compact_shuts_down_wsl_then_runs_diskpart() {
-        let (_d, env) = setup();
+    fn ubuntu_disk(env: &Env) -> PathBuf {
         let disk = env.local_app_data.join("Packages/Ubuntu/LocalState/ext4.vhdx");
         write_file(&disk, 10);
+        disk
+    }
+
+    #[test]
+    fn compact_shuts_down_wsl_then_pipes_script_to_diskpart() {
+        let (_d, env) = setup();
+        let disk = ubuntu_disk(&env);
+        let canonical = validate_vhd(&disk, &env.user_profiles).unwrap();
         let runner = FakeRunner::new().installed(&["wsl", "diskpart"]);
         let r = execute(&req(ElevatedAction::CompactVhd { path: disk }), &env, &runner, false);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        let calls = runner.calls();
-        assert_eq!(calls[0], "wsl --shutdown");
-        assert!(calls[1].starts_with("diskpart /s "));
+        let (wsl, diskpart) = (sys(&env, "wsl.exe"), sys(&env, "diskpart.exe"));
+        assert_eq!(runner.calls(), vec![format!("{wsl} --shutdown"), diskpart.clone()]);
+        let script = format!(
+            "select vdisk file=\"{}\"\r\nattach vdisk readonly\r\ncompact vdisk\r\ndetach vdisk\r\nexit\r\n",
+            canonical.display()
+        );
+        assert_eq!(runner.inputs(), vec![(diskpart, script)]);
+    }
+
+    #[test]
+    fn failed_wsl_shutdown_is_skipped_and_diskpart_not_run() {
+        let (_d, env) = setup();
+        let disk = ubuntu_disk(&env);
+        let runner = FakeRunner::new().installed(&["wsl", "diskpart"]).on("--shutdown", 1, "");
+        let r = execute(&req(ElevatedAction::CompactVhd { path: disk }), &env, &runner, false);
+        assert_eq!((r.skipped, r.errors.len()), (1, 1));
+        assert_eq!(runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn failed_diskpart_is_skipped() {
+        let (_d, env) = setup();
+        let disk = ubuntu_disk(&env);
+        let runner = FakeRunner::new().installed(&["wsl", "diskpart"]).on("diskpart", 1, "DiskPart has encountered an error");
+        let r = execute(&req(ElevatedAction::CompactVhd { path: disk }), &env, &runner, false);
+        assert_eq!((r.skipped, r.errors.len()), (1, 1));
+        assert!(r.errors[0].contains("DiskPart has encountered an error"));
     }
 
     #[test]
     fn dry_run_runs_no_commands_and_deletes_nothing() {
         let (_d, env) = setup();
         write_file(&wu_download(&env).join("a.cab"), 60);
-        let runner = FakeRunner::new().installed(&["net"]);
+        let runner = FakeRunner::new().installed(&["net", "sc"]).on("query", 0, "RUNNING");
         let r = execute(&req(ElevatedAction::CleanWindowsUpdateCache), &env, &runner, true);
         assert_eq!(r.bytes_freed, 60);
         assert!(runner.calls().is_empty());
@@ -390,6 +511,20 @@ mod tests {
         assert!(root.join("sub/a.bin").exists());
     }
 
+    #[test]
+    fn remove_into_deletes_resolved_path_for_non_canonical_input() {
+        let (_d, env) = setup();
+        let root = windows_temp(&env);
+        write_file(&root.join("f.tmp"), 7);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let mut r = ActionResult::default();
+        remove_into(&Safety::new(&env, &[]), &root.join("sub").join("..").join("f.tmp"), &root, false, &mut r);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.bytes_freed, 7);
+        assert!(!root.join("f.tmp").exists());
+        assert!(root.join("sub").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn validate_vhd_rejects_symlink() {
@@ -398,14 +533,63 @@ mod tests {
         write_file(&real, 10);
         let link = env.local_app_data.join("ext4.vhdx");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(validate_vhd(&link).is_err());
+        assert!(validate_vhd(&link, &env.user_profiles).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_vhd_rejects_linked_ancestor() {
+        let (_d, env) = setup();
+        let real_dir = env.local_app_data.join("real");
+        write_file(&real_dir.join("ext4.vhdx"), 10);
+        std::os::unix::fs::symlink(&real_dir, env.local_app_data.join("lnk")).unwrap();
+        assert!(validate_vhd(&real_dir.join("ext4.vhdx"), &env.user_profiles).is_ok());
+        let err = validate_vhd(&env.local_app_data.join("lnk").join("ext4.vhdx"), &env.user_profiles).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_vhd_rejects_junction_ancestor() {
+        let (_d, env) = setup();
+        let real_dir = env.local_app_data.join("real");
+        write_file(&real_dir.join("ext4.vhdx"), 10);
+        let junction = env.local_app_data.join("junction");
+        let strip = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let out = crate::command::RealRunner
+            .run("cmd", &["/C", "mklink", "/J", &strip(&junction), &strip(&real_dir)], crate::command::DEFAULT_TIMEOUT)
+            .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert!(validate_vhd(&real_dir.join("ext4.vhdx"), &env.user_profiles).is_ok());
+        let err = validate_vhd(&junction.join("ext4.vhdx"), &env.user_profiles).unwrap_err();
+        assert!(err.contains("link"), "{err}");
     }
 
     #[test]
     fn validate_vhd_rejects_relative_path() {
         let (_d, env) = setup();
         write_file(&env.local_app_data.join("ext4.vhdx"), 10);
-        assert!(validate_vhd(Path::new("ext4.vhdx")).is_err());
-        assert!(validate_vhd(&env.local_app_data.join("ext4.vhdx")).is_ok());
+        assert!(validate_vhd(Path::new("ext4.vhdx"), &env.user_profiles).is_err());
+        assert!(validate_vhd(&env.local_app_data.join("ext4.vhdx"), &env.user_profiles).is_ok());
+    }
+
+    #[test]
+    fn validate_vhd_requires_a_profile_appdata_local_location() {
+        let (_d, env) = setup();
+        let root = &env.user_profiles;
+        let ok = root.join("other").join("appdata").join("LOCAL").join("Docker").join("docker_data.vhdx");
+        let deep = root.join("a").join("b").join("AppData").join("Local").join("ext4.vhdx");
+        let roaming = root.join("user").join("AppData").join("Roaming").join("ext4.vhdx");
+        let bare = root.join("user").join("AppData").join("Local");
+        for p in [&ok, &deep, &roaming] {
+            write_file(p, 10);
+        }
+        assert!(validate_vhd(&ok, root).is_ok(), "case-insensitive match");
+        assert!(validate_vhd(&deep, root).is_err());
+        assert!(validate_vhd(&roaming, root).is_err());
+        assert!(validate_vhd(&bare.join("ext4.vhdx"), &env.windows_dir).is_err(), "different profiles root");
+        assert!(check_canonical_vhd(&bare.join("other.vhdx"), root).is_err(), "canonical name must be allowed");
+        assert!(check_canonical_vhd(&bare.join("EXT4.VHDX"), root).is_ok());
+        assert!(check_canonical_vhd(&bare.join("x\"\r\nclean").join("ext4.vhdx"), root).is_err(), "no script injection");
     }
 }

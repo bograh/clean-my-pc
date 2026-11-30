@@ -83,11 +83,7 @@ impl Safety {
             env.windows_dir.clone(),
             env.program_data.clone(),
         ];
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-            if let Some(p) = std::env::var_os(var) {
-                raw.push(PathBuf::from(p));
-            }
-        }
+        raw.extend(env.program_files.iter().cloned());
         Safety {
             protected: raw.iter().filter_map(|p| canon(p)).collect(),
             excluded: excluded.iter().filter_map(|p| canon(p)).collect(),
@@ -168,6 +164,17 @@ mod tests {
         fs::create_dir_all(&elsewhere).unwrap();
         let s = Safety::new(&f.env, &[]);
         assert!(matches!(s.check(&elsewhere, &f.env.temp), Err(SafetyError::OutsideRoot { .. })));
+    }
+
+    #[test]
+    fn protects_program_files_from_env() {
+        let f = fixture();
+        let pf = f.root.join("PF");
+        fs::create_dir_all(&pf).unwrap();
+        let mut env = f.env.clone();
+        env.program_files = vec![pf.clone()];
+        let s = Safety::new(&env, &[]);
+        assert!(matches!(s.check(&pf, &f.root), Err(SafetyError::Protected(_))));
     }
 
     #[test]
