@@ -79,37 +79,55 @@ impl Ctx {
         result
     }
 
+    /// Removes one selected item: counts 1 in `items_cleaned`, or 1 in `skipped` if anything in it
+    /// could not be removed. File counts go to the log, not the report.
     pub fn remove(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) {
+        if self.remove_part(path, allowed_root, report) {
+            report.items_cleaned += 1;
+        } else {
+            report.skipped += 1;
+        }
+    }
+
+    /// Removes part of an item (bytes and errors are reported, item counts are left to the caller).
+    /// Returns true if everything was removed.
+    pub fn remove_part(&self, path: &Path, allowed_root: &Path, report: &mut CleanReport) -> bool {
         let prefix = if self.dry_run { "[dry-run] " } else { "" };
         match safe_remove(&self.safety, path, allowed_root, self.dry_run) {
             Err(e) => {
-                report.skipped += 1;
                 report.errors.push(e.to_string());
                 self.note(format!("refused {}: {e}", path.display()));
+                false
             }
             Ok(s) => {
                 report.bytes_freed += s.bytes_freed;
-                report.skipped += s.skipped;
-                if s.skipped == 0 {
-                    report.items_cleaned += 1;
-                }
                 if let Some(e) = s.first_error {
                     report.errors.push(e);
                 }
                 self.note(format!("{prefix}removed {} ({} bytes, {} skipped)", path.display(), s.bytes_freed, s.skipped));
+                s.skipped == 0
             }
         }
     }
 
-    /// Removes every direct child of `dir`, keeping `dir` itself.
+    /// Removes every direct child of `dir`, keeping `dir` itself. The whole directory is one item.
     pub fn remove_children(&self, dir: &Path, report: &mut CleanReport) {
         match std::fs::read_dir(dir) {
             Ok(entries) => {
+                let mut all = true;
                 for entry in entries.flatten() {
-                    self.remove(&entry.path(), dir, report);
+                    all &= self.remove_part(&entry.path(), dir, report);
+                }
+                if all {
+                    report.items_cleaned += 1;
+                } else {
+                    report.skipped += 1;
                 }
             }
-            Err(e) => report.errors.push(format!("{}: {e}", dir.display())),
+            Err(e) => {
+                report.skipped += 1;
+                report.errors.push(format!("{}: {e}", dir.display()));
+            }
         }
     }
 }
@@ -178,7 +196,8 @@ mod tests {
         let mut r = CleanReport::new("x");
         c.remove_children(&target, &mut r);
         assert_eq!(r.bytes_freed, 15);
-        assert_eq!(r.items_cleaned, 2);
+        assert_eq!(r.items_cleaned, 1, "one selected item, not one per child");
+        assert_eq!(r.skipped, 0);
         assert!(target.exists());
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }

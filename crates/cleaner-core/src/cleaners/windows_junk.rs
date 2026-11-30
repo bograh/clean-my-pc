@@ -87,8 +87,14 @@ impl Cleaner for UserTempCleaner {
                 report.errors.push(format!("{}: missing path", item.label));
                 continue;
             };
+            let mut all = true;
             for entry in entries_older_than(dir, hours(ctx)) {
-                ctx.remove(&entry, &temp, &mut report);
+                all &= ctx.remove_part(&entry, &temp, &mut report);
+            }
+            if all {
+                report.items_cleaned += 1;
+            } else {
+                report.skipped += 1;
             }
         }
         report
@@ -304,8 +310,24 @@ mod tests {
         assert_eq!(items[0].size_bytes, 100);
         let report = UserTempCleaner.clean(&c, &items);
         assert_eq!(report.bytes_freed, 100);
+        assert_eq!(report.items_cleaned, 1);
         assert!(env.temp.join("new.tmp").exists());
         assert!(!env.temp.join("old.tmp").exists());
+    }
+
+    #[test]
+    fn user_temp_counts_one_item_regardless_of_entries() {
+        let (_d, env) = setup();
+        for n in ["a.tmp", "b.tmp", "c.tmp"] {
+            write_file(&env.temp.join(n), 10);
+            old(&env.temp.join(n));
+        }
+        let c = ctx(env, FakeRunner::new());
+        let items = UserTempCleaner.scan(&c).unwrap();
+        let report = UserTempCleaner.clean(&c, &items);
+        assert_eq!(report.bytes_freed, 30);
+        assert_eq!(report.items_cleaned, 1);
+        assert_eq!(report.skipped, 0);
     }
 
     #[test]

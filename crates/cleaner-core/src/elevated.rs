@@ -29,6 +29,9 @@ pub struct ActionRequest {
 pub struct ActionFile {
     pub dry_run: bool,
     pub requests: Vec<ActionRequest>,
+    /// The user's excluded paths; the helper only ever uses them to narrow deletion.
+    #[serde(default)]
+    pub excluded_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -240,7 +243,12 @@ fn service_running(stdout: &str) -> bool {
 const DISKPART_ERRORS: &[&str] = &["diskpart has encountered an error", "virtual disk service error"];
 
 pub fn execute(req: &ActionRequest, env: &Env, runner: &dyn CommandRunner, dry_run: bool) -> ActionResult {
-    let safety = Safety::new(env, &[]);
+    execute_with(req, env, runner, dry_run, &[])
+}
+
+/// Like `execute`, additionally refusing to touch anything inside `excluded` (user exclusions).
+pub fn execute_with(req: &ActionRequest, env: &Env, runner: &dyn CommandRunner, dry_run: bool, excluded: &[PathBuf]) -> ActionResult {
+    let safety = Safety::new(env, excluded);
     let mut result = ActionResult { cleaner_id: req.cleaner_id.clone(), ..Default::default() };
     let service_timeout = Duration::from_secs(120);
     match &req.action {
@@ -549,6 +557,35 @@ mod tests {
         assert_eq!(r.bytes_freed, 0);
         assert!(root.join("link").symlink_metadata().is_err());
         assert!(outside.join("keep.txt").exists());
+    }
+
+    #[test]
+    #[allow(deprecated)] // filetime's set_file_mtime is deprecated upstream; kept for brevity
+    fn execute_with_honours_user_exclusions() {
+        let (_d, env) = setup();
+        let wt = windows_temp(&env);
+        write_file(&wt.join("keep/x.bin"), 5);
+        write_file(&wt.join("drop.bin"), 7);
+        for p in ["keep/x.bin", "keep", "drop.bin"] {
+            set_file_mtime(wt.join(p), FileTime::from_unix_time(now_ms() / 1000 - 3 * 86400, 0)).unwrap();
+        }
+        let r = execute_with(
+            &req(ElevatedAction::CleanWindowsTemp { min_age_hours: 24 }),
+            &env,
+            &FakeRunner::new(),
+            false,
+            &[wt.join("keep")],
+        );
+        assert_eq!(r.bytes_freed, 7);
+        assert_eq!(r.skipped, 1);
+        assert!(wt.join("keep/x.bin").exists());
+        assert!(!wt.join("drop.bin").exists());
+    }
+
+    #[test]
+    fn action_file_without_excluded_paths_still_parses() {
+        let f: ActionFile = serde_json::from_str(r#"{"dryRun":false,"requests":[]}"#).unwrap();
+        assert!(f.excluded_paths.is_empty());
     }
 
     #[test]

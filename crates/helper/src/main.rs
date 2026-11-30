@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use cleaner_core::command::{CommandRunner, RealRunner};
-use cleaner_core::elevated::{execute, has_trailing_dot_or_space, reject_linked_ancestors, under_user_dir, ActionFile, ActionResult};
+use cleaner_core::elevated::{execute_with, has_trailing_dot_or_space, reject_linked_ancestors, under_user_dir, ActionFile, ActionResult};
 use cleaner_core::env::Env;
 use cleaner_core::fsutil::is_link_or_reparse;
 use std::path::Path;
@@ -26,7 +26,7 @@ fn run_with(input: &Path, output: &Path, env: &Env, runner: &dyn CommandRunner) 
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
     let (results, outcome) = match parsed {
-        Ok(file) => (file.requests.iter().map(|r| execute(r, env, runner, file.dry_run)).collect::<Vec<_>>(), Ok(())),
+        Ok(file) => (file.requests.iter().map(|r| execute_with(r, env, runner, file.dry_run, &file.excluded_paths)).collect::<Vec<_>>(), Ok(())),
         Err(e) => (vec![error_result(format!("invalid action file: {e}"))], Err(e)),
     };
     write_results(output, &results)?;
@@ -144,6 +144,7 @@ mod tests {
                 ActionRequest { cleaner_id: "windows-temp".into(), action: ElevatedAction::CleanWindowsTemp { min_age_hours: 24 } },
                 ActionRequest { cleaner_id: "wsl-compact".into(), action: ElevatedAction::CompactVhd { path: f.job.join("nope.vhdx") } },
             ],
+            excluded_paths: vec![],
         };
         std::fs::write(&input, serde_json::to_string(&file).unwrap()).unwrap();
         run_with(&input, &output, &f.env, &FakeRunner::new()).unwrap();
