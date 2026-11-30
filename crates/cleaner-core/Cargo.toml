@@ -1,0 +1,19 @@
+[package]
+name = "cleaner-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+which.workspace = true
+wait-timeout.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Com"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+filetime.workspace = true
