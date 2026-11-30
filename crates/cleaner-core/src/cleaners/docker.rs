@@ -165,8 +165,9 @@ impl Cleaner for DockerCleaner {
                     Item::new(id, &i.id, format!("<none> {short}"), parse_size(&i.size), Risk::Safe).with_meta("target", &i.id)
                 })
                 .collect(),
-            Kind::UnusedImages => df
-                .images
+            Kind::UnusedImages => {
+                let mut seen = std::collections::HashSet::new();
+                df.images
                 .iter()
                 .filter(|i| i.repository != "<none>" && i.containers == "0")
                 .map(|i| {
@@ -180,7 +181,10 @@ impl Cleaner for DockerCleaner {
                     let size = if unique > 0 { unique } else { parse_size(&i.size) };
                     Item::new(id, &reference, reference.clone(), size, Risk::Review).with_meta("target", reference)
                 })
-                .collect(),
+                // Rows without a usable tag fall back to the image ID, which can repeat.
+                .filter(|item| seen.insert(item.id.clone()))
+                .collect()
+            }
             Kind::Volumes => df
                 .volumes
                 .iter()
@@ -399,6 +403,18 @@ mod tests {
         assert_eq!(items[1].meta("target"), Some("app:latest"));
         assert_eq!(items[2].id, "docker-unused-images:sha256:untag");
         assert_eq!(items[2].meta("target"), Some("sha256:untag"));
+    }
+
+    #[test]
+    fn untagged_unused_images_sharing_an_id_are_deduped() {
+        const DF3: &str = r#"{"Images": [
+          {"ID":"sha256:dup","Repository":"a","Tag":"<none>","Containers":"0","Size":"1MB","UniqueSize":"1MB"},
+          {"ID":"sha256:dup","Repository":"b","Tag":"<none>","Containers":"0","Size":"1MB","UniqueSize":"1MB"}
+        ]}"#;
+        let r = FakeRunner::new().installed(&["docker"]).on("docker system df -v --format json", 0, DF3);
+        let items = cleaner("docker-unused-images").scan(&ctx(env(), r)).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].id, "docker-unused-images:sha256:dup");
     }
 
     #[test]

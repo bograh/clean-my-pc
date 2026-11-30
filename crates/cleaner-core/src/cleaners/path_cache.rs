@@ -47,7 +47,11 @@ impl Cleaner for PathCacheCleaner {
     fn clean(&self, ctx: &Ctx, items: &[Item]) -> CleanReport {
         let mut report = CleanReport::new(self.id);
         for item in items {
-            let Some(path) = &item.path else { continue };
+            let Some(path) = &item.path else {
+                report.skipped += 1;
+                report.errors.push(format!("{}: missing path", item.label));
+                continue;
+            };
             let root = path.parent().unwrap_or(path);
             ctx.remove(path, root, &mut report);
         }
@@ -132,6 +136,18 @@ mod tests {
         assert_eq!(report.bytes_freed, 100);
         assert_eq!(report.items_cleaned, 1);
         assert!(!cache.exists());
+    }
+
+    #[test]
+    fn item_without_path_is_skipped_with_error() {
+        let d = tempfile::tempdir().unwrap();
+        let env = materialize(&std::fs::canonicalize(d.path()).unwrap());
+        let c = ctx(env, FakeRunner::new());
+        let orphan = Item::new("cargo", "x", "orphan", 10, Risk::Safe);
+        let report = cargo().clean(&c, &[orphan]);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.items_cleaned, 0);
     }
 
     #[test]
