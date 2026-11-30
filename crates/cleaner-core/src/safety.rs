@@ -32,7 +32,7 @@ fn names_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     }
 }
 
-fn starts_with_ci(a: &Path, b: &Path) -> bool {
+pub(crate) fn starts_with_ci(a: &Path, b: &Path) -> bool {
     if !cfg!(windows) {
         return a.starts_with(b);
     }

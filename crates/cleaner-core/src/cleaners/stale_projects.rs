@@ -1,6 +1,7 @@
 use crate::cleaner::{Cleaner, Ctx};
-use crate::fsutil::{dir_size, mtime_ms, newest_mtime_ms, now_ms};
+use crate::fsutil::{dir_size, mtime_ms, now_ms};
 use crate::model::{Availability, Category, CleanReport, Item, Risk};
+use crate::safety::starts_with_ci;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
@@ -19,7 +20,7 @@ const RULES: &[Rule] = &[
     Rule { dir: ".next", markers: &["package.json"] },
     Rule { dir: ".turbo", markers: &["package.json"] },
     Rule { dir: "dist", markers: &["package.json"] },
-    Rule { dir: "build", markers: &["package.json", "build.gradle", "build.gradle.kts"] },
+    Rule { dir: "build", markers: &["build.gradle", "build.gradle.kts"] },
     Rule { dir: "target", markers: &["Cargo.toml", "pom.xml"] },
     Rule { dir: ".gradle", markers: &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"] },
     Rule { dir: "__pycache__", markers: &["*.py"] },
@@ -41,10 +42,39 @@ fn is_artifact(name: &str, files: &HashSet<String>) -> bool {
     RULES.iter().any(|r| r.dir == name && r.markers.iter().any(|m| has_marker(files, m)))
 }
 
-/// Newest mtime among the project's direct files and everything under `src/`.
-fn project_activity(project: &Path, files: &HashSet<String>) -> Option<i64> {
-    let direct = files.iter().filter_map(|f| fs::symlink_metadata(project.join(f)).ok()).filter_map(|m| mtime_ms(&m));
-    direct.chain(newest_mtime_ms(&project.join("src"))).max()
+/// Newest file mtime anywhere in the project tree. Symlinks are never followed, and artifact
+/// dirs (by name, whatever their markers) and SKIP_DIRS are not counted. None if nothing is readable.
+fn project_activity(project: &Path) -> Option<i64> {
+    let mut newest = None;
+    newest_file_mtime(project, 0, &mut newest);
+    newest
+}
+
+fn newest_file_mtime(dir: &Path, depth: usize, newest: &mut Option<i64>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIP_DIRS.contains(&name.as_str()) || RULES.iter().any(|r| r.dir == name) {
+                continue;
+            }
+            newest_file_mtime(&entry.path(), depth + 1, newest);
+        } else if let Some(m) = entry.metadata().ok().as_ref().and_then(mtime_ms) {
+            *newest = (*newest).max(Some(m));
+        }
+    }
+}
+
+/// True if `path` is inside an excluded path, or contains one.
+fn touches_excluded(path: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|e| starts_with_ci(path, e) || starts_with_ci(e, path))
 }
 
 struct Candidate {
@@ -54,7 +84,7 @@ struct Candidate {
 }
 
 fn walk(dir: &Path, root: &Path, depth: usize, cutoff: i64, excluded: &[PathBuf], out: &mut Vec<Candidate>) {
-    if depth > MAX_DEPTH || excluded.iter().any(|e| dir.starts_with(e)) {
+    if depth > MAX_DEPTH || excluded.iter().any(|e| starts_with_ci(dir, e)) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -75,7 +105,10 @@ fn walk(dir: &Path, root: &Path, depth: usize, cutoff: i64, excluded: &[PathBuf]
     for name in subdirs {
         let path = dir.join(&name);
         if is_artifact(&name, &files) {
-            let act = *activity.get_or_insert_with(|| project_activity(dir, &files));
+            if touches_excluded(&path, excluded) {
+                continue;
+            }
+            let act = *activity.get_or_insert_with(|| project_activity(dir));
             if act.is_some_and(|a| a < cutoff) {
                 out.push(Candidate { path, root: root.to_path_buf(), activity: act });
             }
@@ -107,10 +140,17 @@ impl Cleaner for StaleProjectsCleaner {
 
     fn scan(&self, ctx: &Ctx) -> Result<Vec<Item>, String> {
         let cutoff = now_ms() - (ctx.settings.stale_days as i64) * 86_400_000;
+        // Walked paths come from canonical roots, so exclusions must be canonical too.
+        let excluded: Vec<PathBuf> = ctx.settings.excluded_paths.iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
+        let roots: Vec<PathBuf> =
+            ctx.settings.scan_roots.iter().filter_map(|r| fs::canonicalize(r).ok()).filter(|r| r.is_dir()).collect();
         let mut candidates = Vec::new();
-        for root in ctx.settings.scan_roots.iter().filter(|r| r.is_dir()) {
-            walk(root, root, 0, cutoff, &ctx.settings.excluded_paths, &mut candidates);
+        for root in &roots {
+            walk(root, root, 0, cutoff, &excluded, &mut candidates);
         }
+        // Overlapping scan roots reach the same artifact twice; keep the first.
+        let mut seen = HashSet::new();
+        candidates.retain(|c| seen.insert(c.path.clone()));
         Ok(candidates
             .into_par_iter()
             .map(|c| {
@@ -131,7 +171,11 @@ impl Cleaner for StaleProjectsCleaner {
             return report;
         }
         for item in items {
-            let (Some(path), Some(root)) = (&item.path, item.meta("root")) else { continue };
+            let (Some(path), Some(root)) = (&item.path, item.meta("root")) else {
+                report.skipped += 1;
+                report.errors.push(format!("{}: missing path or scan root", item.label));
+                continue;
+            };
             ctx.remove(path, Path::new(root), &mut report);
         }
         report
@@ -175,13 +219,19 @@ mod tests {
     }
 
     fn fixture(build: impl FnOnce(&Path)) -> Fx {
+        fixture_excluding(&[], build)
+    }
+
+    /// `excluded` are paths relative to the scan root; they must exist once `build` has run.
+    fn fixture_excluding(excluded: &[&str], build: impl FnOnce(&Path)) -> Fx {
         let d = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(d.path()).unwrap();
         let env = materialize(&base.join("env"));
         let root = base.join("Code");
         fs::create_dir_all(&root).unwrap();
         build(&root);
-        let settings = Settings { scan_roots: vec![root.clone()], ..Default::default() };
+        let excluded_paths = excluded.iter().map(|e| root.join(e)).collect();
+        let settings = Settings { scan_roots: vec![root.clone()], excluded_paths, ..Default::default() };
         Fx { _d: d, root: root.clone(), ctx: ctx_with(env, FakeRunner::new(), settings) }
     }
 
@@ -273,6 +323,121 @@ mod tests {
         let report = StaleProjectsCleaner.clean(&fx.ctx, &[]);
         assert_eq!(report, CleanReport::new("stale-projects"));
         assert!(fx.root.join("p/target/x").exists());
+    }
+
+    #[test]
+    fn excluded_artifact_is_not_offered() {
+        let fx = fixture_excluding(&["web/node_modules"], |root| {
+            write_file(&root.join("web/package.json"), 10);
+            write_file(&root.join("web/node_modules/x.js"), 5);
+            write_file(&root.join("api/package.json"), 10);
+            write_file(&root.join("api/node_modules/y.js"), 7);
+            age_tree(&root.join("web"), 60);
+            age_tree(&root.join("api"), 60);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].path.as_ref().unwrap().starts_with(fx.root.join("api")));
+    }
+
+    #[test]
+    fn artifact_containing_excluded_path_is_not_offered() {
+        let fx = fixture_excluding(&["p/target/keep"], |root| {
+            write_file(&root.join("p/Cargo.toml"), 1);
+            write_file(&root.join("p/target/keep/precious.rlib"), 9);
+            write_file(&root.join("p/target/debug/app"), 100);
+            age_tree(&root.join("p"), 60);
+        });
+        assert!(StaleProjectsCleaner.scan(&fx.ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_file_outside_src_keeps_project_fresh() {
+        let fx = fixture(|root| {
+            write_file(&root.join("web/package.json"), 10);
+            write_file(&root.join("web/node_modules/x.js"), 5);
+            age_tree(&root.join("web"), 60);
+            write_file(&root.join("web/app/page.tsx"), 5);
+        });
+        assert!(StaleProjectsCleaner.scan(&fx.ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_file_inside_artifact_is_not_activity() {
+        let fx = fixture(|root| {
+            write_file(&root.join("web/package.json"), 10);
+            write_file(&root.join("web/node_modules/x.js"), 5);
+            age_tree(&root.join("web"), 60);
+            write_file(&root.join("web/node_modules/fresh.js"), 5);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+    }
+
+    #[test]
+    fn build_dir_needs_gradle_marker() {
+        let fx = fixture(|root| {
+            write_file(&root.join("js/package.json"), 10);
+            write_file(&root.join("js/build/bundle.js"), 50);
+            write_file(&root.join("jvm/build.gradle"), 10);
+            write_file(&root.join("jvm/build/libs/app.jar"), 60);
+            age_tree(&root.join("js"), 60);
+            age_tree(&root.join("jvm"), 60);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].path.as_ref().unwrap().starts_with(fx.root.join("jvm")));
+    }
+
+    #[test]
+    fn pycache_uses_py_source_marker() {
+        let fx = fixture(|root| {
+            write_file(&root.join("tool/main.py"), 10);
+            write_file(&root.join("tool/__pycache__/main.cpython-312.pyc"), 30);
+            age_tree(&root.join("tool"), 60);
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].size_bytes, 30);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_duplicate_candidates() {
+        let fx = fixture(|root| {
+            write_file(&root.join("p/package.json"), 10);
+            write_file(&root.join("p/node_modules/x.js"), 5);
+            age_tree(&root.join("p"), 60);
+        });
+        let settings = Settings { scan_roots: vec![fx.root.clone(), fx.root.join("p")], ..Default::default() };
+        let ctx = ctx_with(materialize(&fx.root.parent().unwrap().join("env2")), FakeRunner::new(), settings);
+        let items = StaleProjectsCleaner.scan(&ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+    }
+
+    #[test]
+    fn item_without_path_is_skipped_with_error() {
+        let fx = fixture(|_| {});
+        let orphan = Item::new("stale-projects", "orphan", "orphan", 10, Risk::Review);
+        let report = StaleProjectsCleaner.clean(&fx.ctx, &[orphan]);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.bytes_freed, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dirs_are_not_descended_or_counted_as_activity() {
+        let fx = fixture(|root| {
+            write_file(&root.join("real/package.json"), 10);
+            write_file(&root.join("real/node_modules/x.js"), 5);
+            age_tree(&root.join("real"), 60);
+            write_file(&root.join("outside/fresh.txt"), 5);
+            std::os::unix::fs::symlink(root.join("outside"), root.join("real/link")).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        });
+        let items = StaleProjectsCleaner.scan(&fx.ctx).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].path.as_ref().unwrap().starts_with(fx.root.join("real")));
     }
 
     #[test]
